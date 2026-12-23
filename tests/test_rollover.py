@@ -31,6 +31,15 @@ class RolloverTests(unittest.TestCase):
         self.config = json.loads((ROOT / "config.example.json").read_text(encoding="utf-8"))
 
     def tearDown(self) -> None:
+        # close_month archives copies read-only on purpose; on Windows a
+        # read-only file cannot be deleted by TemporaryDirectory.cleanup().
+        writable = stat.S_IWRITE | stat.S_IREAD
+        for item in sorted(self.temp_path.rglob("*"), reverse=True):
+            try:
+                if item.is_file():
+                    item.chmod(writable)
+            except OSError:
+                pass
         self.temp.cleanup()
 
     @staticmethod
@@ -217,9 +226,13 @@ class RolloverTests(unittest.TestCase):
         data_dir = self.temp_path / "data"
         data_dir.mkdir()
         ledger = data_dir / "tnld_register.db"
-        with sqlite3.connect(ledger) as connection:
+        connection = sqlite3.connect(ledger)
+        try:
             connection.execute("CREATE TABLE ledger_probe (value TEXT)")
             connection.execute("INSERT INTO ledger_probe VALUES (?)", ("synthetic",))
+            connection.commit()
+        finally:
+            connection.close()
         archive_dir = self.temp_path / "archive"
         config = {
             "data_dir": str(data_dir),
@@ -241,8 +254,11 @@ class RolloverTests(unittest.TestCase):
             self.assertEqual(archived.stat().st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH), 0)
             self.assertEqual(len(result["files"][archived_paths.index(archived)]["sha256"]), 64)
         ledger_copy = next(path for path in archived_paths if path.suffix == ".db")
-        with sqlite3.connect(ledger_copy) as connection:
+        connection = sqlite3.connect(ledger_copy)
+        try:
             self.assertEqual(connection.execute("SELECT value FROM ledger_probe").fetchone()[0], "synthetic")
+        finally:
+            connection.close()
         self.assertTrue(delivery.exists())
         self.assertTrue(transit.exists())
         self.assertTrue(sync.exists())

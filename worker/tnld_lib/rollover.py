@@ -407,8 +407,11 @@ def close_month(config: dict, period: str) -> dict:
                     shutil.copy2(source, destination)
             copied_hash = _sha256(destination)
             if source in ledger_sources:
-                with sqlite3.connect(str(destination)) as snapshot_connection:
+                snapshot_connection = sqlite3.connect(str(destination))
+                try:
                     integrity = snapshot_connection.execute("PRAGMA integrity_check").fetchone()[0]
+                finally:
+                    snapshot_connection.close()
                 if integrity != "ok":
                     errors.append(f"SQLite archive integrity check failed for {source}: {integrity}")
                     continue
