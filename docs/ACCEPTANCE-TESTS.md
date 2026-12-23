@@ -8,13 +8,13 @@ For T1, use copies of the verified pre-edit workbooks backed up at **11:47 (Deli
 
 ## T1 — Replay 21–23.12.2026 against verified copies
 
-**Preconditions:** Owner-PC Excel 2021 and Worker prerequisites are available; all source and destination workbooks are closed and saved; the 11:47/11:51 backups and pre-edit hashes are recorded; validated final reference files are available read-only for comparison. The replay source is authorized locally and is not committed.
+**Preconditions:** Owner-PC Excel 2021 and Worker prerequisites are available; all source and destination workbooks are closed and saved; the 11:47/11:51 backups and pre-edit hashes are recorded; validated final reference files are available read-only for comparison. The replay source is authorized locally and is not committed. Record the exact four source tab names from the verified Delivery copy in the run log before starting. The checked-in PLAN specifies four sheets across 21–23.12.2026 but does not state their exact tab names; do not guess them. If the Owner's verified copy cannot establish all four names, stop and resolve the source manifest before calling T1.
 
-**Steps:** On disposable copies, run `python worker/tnld_auto.py precheck --json`, inspect that there are no blocking flags, then run `python worker/tnld_auto.py run --json`. Reopen the saved outputs read-only in a fresh Excel instance and compare cell values and formatting with the verified final references. Check row boundaries, fills, merges, borders, formulas, and untouched areas; compare pre/post hashes or saved cell snapshots for old rows.
+**Steps:** On disposable copies, record the four exact source tabs, then run `python worker/tnld_auto.py precheck --json`; inspect that there are no blocking flags. Run `python worker/tnld_auto.py run --json`, followed by `python worker/tnld_auto.py verify --json`. Reopen the saved outputs read-only in a fresh Excel instance and compare cell values and formatting with the verified final references. Check row boundaries, fills, merges, borders, formulas, and untouched areas; compare pre/post hashes or saved cell snapshots for old rows.
 
 **Evidence:** CLI JSON for precheck/run/verify; workbook and sheet names; row maps; before/after hashes; screenshots or exported comparison records showing the changed rows, fills, merges and borders; backup paths; evidence that PTT-LAO/`SUMMERY PTTLAO` was not changed. Do not attach real workbook/customer data to the PR.
 
-**Pass:** Exactly 19 rows are added to Delivery `SUMMERY` rows **146–164**, Transit `Operation` rows **149–167**, and `Transit operation to TNLD` rows **148–166**. Values, fills/colours, merges, borders, and relevant formulas match the verified final files. Transit rows **7–147** remain unchanged. PTT-LAO remains untouched because this replay has no new PTT-LAO input. Every target had a pre-edit backup. No extra or duplicate row is written.
+**Pass:** Exactly 19 rows from the four recorded source tabs are added to Delivery `SUMMERY` rows **146–164**, Transit `Operation` rows **149–167**, and `Transit operation to TNLD` rows **148–166**. Values, fills/colours, merges, borders, and relevant formulas match the verified final files. Delivery `SUMMERY` rows **1–145**, Operation rows **7–148**, and Transit rows **7–147** remain unchanged. PTT-LAO remains untouched because this replay has no new PTT-LAO input. Every target had a pre-edit backup. No extra or duplicate row is written.
 
 **Verifiable:** Cloud can check synthetic-fixture test logic and expected ranges only. **Owner-PC only:** actual replay, Excel rendering/COM, reference equality, backup integrity on the PC, and unchanged legacy rows/sheets.
 
@@ -96,9 +96,11 @@ For completeness, the documented validation-code set is `MISSING_REQUIRED`, `INV
 
 **Preconditions:** T1 replay and required local components have passed. Shadow mode must not write to official workbook targets; the existing routine remains the comparison reference until the Owner authorizes cutover.
 
-**Steps:** For three consecutive operating days, run the new system in shadow/dry-run mode alongside the existing process. Compare per-day row mappings, values, flags, and totals; count duplicate fingerprints and record runtime AI-token usage for the new path.
+**Shadow definition and exact command:** Shadow is strictly a read-only precheck followed by comparison with the verified final workbooks; it is not a write-mode `run --dry-run` (no such flag is defined in `docs/INTERFACES.md`). On each of three consecutive operating days, invoke only `python worker/tnld_auto.py precheck --json`. Do not invoke the `run` command. Compare the precheck's discovered source rows, `rows_new`/`rows_known`, and flags with the corresponding daily input and approved final workbook rows using read-only inspection. If precheck cannot expose enough row-level detail to perform that comparison, record the limitation and do not claim a match or pass.
 
-**Evidence:** Three dated, redacted comparison reports and ledger exports; per-day match result; duplicate count; token-usage evidence. Do not disable the old routine as part of this test.
+**Steps:** Repeat the read-only command and comparison for three consecutive operating days alongside the existing process. Count duplicate fingerprints from the source/ledger evidence and record AI-token usage for the new path.
+
+**Evidence:** Three dated, redacted `precheck --json` outputs; source-tab/row manifest; read-only comparisons to the corresponding approved final workbook rows; per-day match result; duplicate count; token-usage evidence. No workbook hash may change as a result of shadow. Do not disable the old routine as part of this test.
 
 **Pass:** **3/3** days match, **zero duplicates**, and **zero AI tokens** used by the new runtime. Cutover/turning off the existing routine is a separately authorized operational step after acceptance.
 
@@ -120,9 +122,9 @@ For completeness, the documented validation-code set is `MISSING_REQUIRED`, `INV
 
 **Preconditions:** Copies of December and January templates/config; synthetic rows whose received/S dates are 31.12.2026 and 01.01.2027. Preserve the original copies and hashes.
 
-**Steps:** Run rollover/precheck with both period entries present. Confirm routing by `date_s`/received date, not machine date or sheet name. Repeat in a disposable setup with the `2027-01` file absent.
+**Steps:** Run rollover/precheck with both period entries present. Confirm routing by `date_s`/received date, not machine date or sheet name. Repeat in a disposable setup with the `2027-01` file absent. Separately exercise the PLAN 9.4 month-end workflow: `new-month --check` for the upcoming period and `close-month --check` after the cutoff; verify that close-month reports the archive location and file hashes without changing source files. These `--check` switches are in PLAN 9.4 but are not defined in the current INTERFACES CLI contract; until that contract is reconciled, mark these command checks **blocked/unverified**, do not assume the flags exist, and do not substitute a mutating command for a check.
 
-**Evidence:** Input rows, period routing result, config keys, both period file hashes before/after, and missing-period alert.
+**Evidence:** Input rows, period routing result, config keys, both period file hashes before/after, missing-period alert, plus redacted monthly check outputs/archive manifest when the interface is reconciled. For close_month archive, retain the archive directory and each reported path/SHA-256.
 
 **Pass:** 31 December goes to **2026-12** and 1 January to **2027-01**; the old-period file is not altered by the January row. If the new-period file/template is missing, processing is blocked with a clear alert and does not append to the December file.
 
@@ -132,7 +134,7 @@ For completeness, the documented validation-code set is `MISSING_REQUIRED`, `INV
 
 **Preconditions:** Disposable synthetic month template deliberately missing required sheet/header and/or `Operation` column V formula(s); no real workbook is used.
 
-**Steps:** Run `python worker/tnld_auto.py new-month --period 2027-01 --template <incomplete-copy>` (or call the documented template check if CLI wiring is not yet available). Inspect output and config before/after.
+**Steps:** Run `python worker/tnld_auto.py new-month --period 2027-01 --template <incomplete-copy>` as specified by INTERFACES and inspect output/config before and after. PLAN 9.4 also names `new-month --check`; verify that preflight separately only after its CLI semantics are added to INTERFACES. Do not attempt `close-month --check` against a real period until that flag is contracted; exercise `close_month` archive behavior on disposable files and confirm returned `archive_dir`, `files`, and SHA-256 values per INTERFACES section 3.
 
 **Evidence:** Command/output JSON; enumerated missing pieces; config diff; template hash.
 
@@ -150,6 +152,7 @@ Review against `docs/INTERFACES.md` section 2; acceptance artifacts are not evid
 - [ ] **L4 Excel/transit/verify:** `worker/tnld_lib/excel.py`, `transit.py`, `verify.py`, `tests/test_transit.py`, `tests/test_verify.py` — Linux-safe imports, guarded COM, backups/locks, formulas, layout and rollback checks.
 - [ ] **L5 Power Query/operator docs:** `reports/queries/qDailyPreview.m`, `qRegister.m`, `qChecks.m`, `qDailySummary.m`, `qReconcile.m`, `reports/BUILD-REPORT.md`, `docs/SOP-1page.md` — valid query bodies, documented build/refresh, no secrets.
 - [ ] **L6 acceptance:** `docs/ACCEPTANCE-TESTS.md`, `tests/test_contract.py` — test matrix maps T1–T11 to evidence and marks local-only checks honestly.
+- [ ] **Monthly workflow contract reconciliation (PLAN 9.2 R5 / 9.4 vs INTERFACES 9):** INTERFACES defines `new-month --period ... --template ...` and `close-month --period ...`, and `close_month(...)` returns archive metadata, but does not define either command's `--check` flag or PLAN 9.4's scheduled month-end/first-day n8n workflow. Confirm whether to add/document those CLI/workflow contracts or revise PLAN before treating the monthly check and scheduling path as accepted. Until resolved, `new-month --check` / `close-month --check` are unverified and the two contracted commands are not evidence of an n8n monthly schedule.
 - [ ] Cross-lane interfaces, CLI JSON shapes, flag codes, and row dictionary match `docs/INTERFACES.md`; no lane-owned files are changed outside their ownership.
 - [ ] All tests pass; any skip names the absent lane/module and explains that it has not yet merged. Attach only synthetic/redacted evidence.
 - [ ] PR targets `main` from `auto/acceptance`; no merge/deploy/live workbook/production change is included.

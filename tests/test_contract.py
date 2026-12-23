@@ -5,10 +5,12 @@ import importlib
 import inspect
 import json
 import re
+import sys
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 INTERFACES = ROOT / "docs" / "INTERFACES.md"
 ACCEPTANCE = ROOT / "docs" / "ACCEPTANCE-TESTS.md"
 
@@ -83,7 +85,7 @@ class ContractTests(unittest.TestCase):
         sql = path.read_text(encoding="utf-8")
         for table in ("batches", "daily_rows"):
             self.assertRegex(sql, rf"(?is)CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[\"`]?{table}\b")
-        self.assertRegex(sql, r"(?is)source_fingerprint\s+TEXT\s+UNIQUE\s+NOT\s+NULL")
+        self.assertRegex(sql, r"(?is)source_fingerprint\s+TEXT\s+(?:UNIQUE\s+NOT\s+NULL|NOT\s+NULL\s+UNIQUE)")
 
     def test_flags_match_interface_contract(self):
         text = INTERFACES.read_text(encoding="utf-8")
@@ -149,14 +151,13 @@ class ContractTests(unittest.TestCase):
             nodes = workflow.get("nodes", [])
             self.assertIsInstance(nodes, list)
             type_names = [str(node.get("type", "")).lower() for node in nodes]
-            names = [str(node.get("name", "")).lower() for node in nodes]
-            lowered = raw.lower()
+            lowered = re.sub(r'(:\s*")=', r"\1", raw.lower())  # n8n expressions may start with ={{ ... }}
             self.assertNotRegex(lowered, r'"(?:token|secret|password|api[_-]?key)"\s*:\s*"(?!\{\{|\$env)[^"\n]{6,}"',
                                 f"Possible hardcoded credential in {path.relative_to(ROOT)}")
             if path.name == "tnld-daily-workflow.json":
                 for required_type in ("scheduletrigger", "manualtrigger", "webhook", "executecommand"):
                     self.assertTrue(any(required_type in kind for kind in type_names), f"Missing node type {required_type}")
-                self.assertTrue(any("tnld daily auto" in name for name in names), "Missing workflow name TNLD Daily Auto")
+                self.assertEqual(workflow.get("name"), "TNLD Daily Auto", "Unexpected workflow name")
                 self.assertTrue(any("tnld_webhook_token" in str(node) for node in nodes),
                                 "Webhook token must be sourced from TNLD_WEBHOOK_TOKEN environment")
             if path.name == "tnld-error-workflow.json":
