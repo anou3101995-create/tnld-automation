@@ -158,7 +158,7 @@ class ContractTests(unittest.TestCase):
                 for required_type in ("scheduletrigger", "manualtrigger", "webhook", "executecommand"):
                     self.assertTrue(any(required_type in kind for kind in type_names), f"Missing node type {required_type}")
                 self.assertEqual(workflow.get("name"), "TNLD Daily Auto", "Unexpected workflow name")
-                self.assertTrue(any("tnld_webhook_token" in str(node) for node in nodes),
+                self.assertTrue(any("tnld_webhook_token" in str(node).lower() for node in nodes),
                                 "Webhook token must be sourced from TNLD_WEBHOOK_TOKEN environment")
             if path.name == "tnld-error-workflow.json":
                 self.assertTrue(any("errortrigger" in kind for kind in type_names), "Missing Error Trigger node")
