@@ -111,7 +111,7 @@ def plan_summary_layout(
     restore: list[str] = []
     for address, bounds in parsed_merges:
         column, start, end = bounds
-        if column not in _GROUP_COLUMNS or end < first or start > last:
+        if end < first or start > last:
             continue
         unmerge.append(address)
         if start < first:
@@ -149,7 +149,7 @@ def plan_summary_layout(
                         (lo, hi) for addr, bounds in parsed_merges
                         if bounds and bounds[0] == column
                         for lo, hi in [(bounds[1], bounds[2])]
-                        if hi == existing_last_row
+                        if lo <= existing_last_row <= hi
                     ]
                     if prior_ranges:
                         merge_start = min(lo for lo, _ in prior_ranges)
@@ -178,10 +178,39 @@ def plan_summary_layout(
                 bounds
                 and bounds[0] == planned["column"]
                 and bounds[1] < bounds[2]
-                and bounds[2] == existing_last_row
+                and bounds[1] <= existing_last_row <= bounds[2]
             ):
                 unmerge.append(address)
     unmerge = list(dict.fromkeys(unmerge))
+    # A planned group extension can reuse an existing merge's upper portion.
+    # Do not restore that upper portion separately or it would overlap the new
+    # merge. Keep any non-overlapping pieces of all other stale template merges.
+    restore_without_overlap: list[str] = []
+    for address in restore:
+        bounds = _range_bounds(address)
+        if not bounds:
+            restore_without_overlap.append(address)
+            continue
+        column, start, end = bounds
+        pieces = [(start, end)]
+        for planned in planned_merges:
+            if planned["column"] != column:
+                continue
+            next_pieces = []
+            for piece_start, piece_end in pieces:
+                if planned["end_row"] < piece_start or planned["start_row"] > piece_end:
+                    next_pieces.append((piece_start, piece_end))
+                else:
+                    if planned["start_row"] > piece_start:
+                        next_pieces.append((piece_start, planned["start_row"] - 1))
+                    if planned["end_row"] < piece_end:
+                        next_pieces.append((planned["end_row"] + 1, piece_end))
+            pieces = next_pieces
+        restore_without_overlap.extend(
+            _range_address(column, piece_start, piece_end)
+            for piece_start, piece_end in pieces
+            if piece_start < piece_end
+        )
     return {
         "first_row": first,
         "last_row": last,
@@ -189,7 +218,7 @@ def plan_summary_layout(
         "colors": colors,
         "merges": planned_merges,
         "unmerge": unmerge,
-        "restore_merges": sorted(set(restore)),
+        "restore_merges": sorted(set(restore_without_overlap)),
     }
 
 
@@ -228,6 +257,8 @@ class _ExcelSession(AbstractContextManager):
                     if os.path.normcase(os.path.abspath(book.FullName)) == os.path.normcase(self.path):
                         if not bool(book.Saved):
                             raise WorkbookLockedError(f"Workbook is open in Excel with unsaved edits: {self.path}")
+                        if bool(book.ReadOnly):
+                            raise WorkbookLockedError(f"Workbook is open in Excel as read-only: {self.path}")
                         self.app = active
                         self.workbook = book
                         break
@@ -238,17 +269,27 @@ class _ExcelSession(AbstractContextManager):
         if self.app is None:
             try:
                 self.app = client.DispatchEx("Excel.Application")
-                self.owns_app = True
+            except Exception as exc:
+                raise ExcelUnavailableError(f"Could not start Excel COM automation; verify Excel is installed: {exc}") from exc
+            self.owns_app = True
+            try:
                 self.app.Visible = False
                 self.app.DisplayAlerts = False
                 self.app.ScreenUpdating = False
                 self.app.Calculation = _XL_CALCULATION_AUTOMATIC
-                self.workbook = self.app.Workbooks.Open(self.path, UpdateLinks=0, ReadOnly=False)
-                self.opened_workbook = True
-            except WorkbookLockedError:
-                raise
             except Exception as exc:
                 self.__exit__(None, None, None)
+                raise ExcelUnavailableError(f"Excel COM automation is unavailable or could not be configured: {exc}") from exc
+            try:
+                self.workbook = self.app.Workbooks.Open(self.path, UpdateLinks=0, ReadOnly=False)
+                self.opened_workbook = True
+                if bool(self.workbook.ReadOnly):
+                    self.__exit__(None, None, None)
+                    raise WorkbookLockedError(f"Workbook opened read-only; refusing to write: {self.path}")
+            except Exception as exc:
+                self.__exit__(None, None, None)
+                if isinstance(exc, WorkbookLockedError):
+                    raise
                 raise WorkbookLockedError(f"Could not open workbook for a safe Excel write: {self.path}: {exc}") from exc
         else:
             try:
@@ -349,9 +390,10 @@ def _next_serial(ws, existing_last: int, count: int) -> list[Any]:
 
 
 def _summary_values(row: Mapping[str, Any], serial: Any) -> tuple:
+    """Map TxRow fields to A:T; optional loss_gain defaults to a blank B cell."""
     fields = (
         serial,
-        row.get("loss_gain"),
+        row.get("loss_gain", ""),
         row.get("truck"),
         row.get("refinery"),
         row.get("delivery_no"),
@@ -381,7 +423,11 @@ def append_summary_rows(
     config: dict,
     backup_path: str | None = None,
 ) -> dict:
-    """Append rows to the correct summary sheet through Excel COM and save."""
+    """Append rows to the correct summary sheet through Excel COM and save.
+
+    Rows use the TxRow contract. Optional ``loss_gain`` fills summary column B
+    and defaults to blank; optional ``source_fingerprint`` populates row_map.
+    """
     result = {"ok": False, "sheet": None, "first_row": None, "last_row": None, "rows_added": 0, "row_map": [], "warnings": [], "errors": []}
     if not rows:
         result.update(ok=True, warnings=["No rows supplied; workbook was not opened."])
@@ -414,7 +460,7 @@ def append_summary_rows(
                 raise WorkbookLayoutError(f"Refusing to overwrite nonblank summary template row {row_num}.")
 
         merge_scan_last = max(used_last + len(rows) + 50, last + 50)
-        merges = _merge_addresses(ws, tuple(_COLUMN_NUMBERS.values()), merge_scan_last)
+        merges = _merge_addresses(ws, tuple(range(1, 21)), merge_scan_last)
         previous = _row_snapshot(ws, existing_last) if existing_last > 5 else None
         plan = plan_summary_layout(rows, existing_last, merges, previous)
 

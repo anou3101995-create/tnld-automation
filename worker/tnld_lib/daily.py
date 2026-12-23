@@ -222,8 +222,18 @@ def validate_row(
 
     quantity = to_number(row.get("quantity_l"))
     lrt30 = to_number(row.get("lrt30_l"))
-    if quantity is not None and quantity != 0 and lrt30 is not None and abs(lrt30 - quantity) / abs(quantity) > 0.03:
-        flags.append(_flag("LRT30_QTY_MISMATCH", "lrt30_l", lrt30, f"Lrt30 quantity {lrt30:g} differs from quantity {quantity:g} by more than 3%."))
+    mismatch = False
+    if quantity is not None or lrt30 is not None:
+        if quantity is None or lrt30 is None:
+            mismatch = True
+        elif quantity == 0:
+            mismatch = lrt30 != 0
+        else:
+            mismatch = abs(lrt30 - quantity) / abs(quantity) > 0.03
+    if mismatch:
+        quantity_text = "blank" if quantity is None else f"{quantity:g}"
+        lrt30_text = "blank" if lrt30 is None else f"{lrt30:g}"
+        flags.append(_flag("LRT30_QTY_MISMATCH", "lrt30_l", lrt30, f"Lrt30 quantity {lrt30_text} differs from quantity {quantity_text} by more than 3%."))
 
     invoice = _cell_text(row.get("invoice_no")).strip()
     if invoice and not re.fullmatch(r"[0-9]{10}", invoice):

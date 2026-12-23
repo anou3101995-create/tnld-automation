@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 import os
+import sys
+from types import ModuleType, SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 from worker.tnld_lib.delivery import (
     ExcelUnavailableError,
+    WorkbookLockedError,
     _ExcelSession,
     find_summary_sheet,
     plan_summary_layout,
@@ -73,6 +77,23 @@ class LayoutPlannerTests(unittest.TestCase):
         self.assertEqual(layout["unmerge"], ["D8:D15"])
         self.assertEqual(layout["restore_merges"], ["D12:D15", "D8:D10"])
 
+    def test_merge_spanning_existing_last_row_is_split_around_new_block(self):
+        rows = [row(fingerprint="new")]
+        layout = plan_summary_layout(rows, 145, merge_cells=["A100:A150"])
+        self.assertEqual(layout["unmerge"], ["A100:A150"])
+        self.assertEqual(layout["restore_merges"], ["A100:A145", "A147:A150"])
+
+        previous_group = row()
+        extended = plan_summary_layout(
+            rows,
+            145,
+            merge_cells=["D100:D150"],
+            preceding_row=previous_group,
+        )
+        self.assertIn({"column": "D", "start_row": 100, "end_row": 146, "value": "Thailoil"}, extended["merges"])
+        self.assertEqual(extended["unmerge"], ["D100:D150"])
+        self.assertEqual(extended["restore_merges"], ["D147:D150"])
+
     def test_row_map_starts_after_last_existing_data_row(self):
         layout = plan_summary_layout([row(fingerprint="a"), row(fingerprint="b")], 145)
         self.assertEqual(layout["first_row"], 146)
@@ -88,6 +109,61 @@ class LayoutPlannerTests(unittest.TestCase):
         with self.assertRaisesRegex(ExcelUnavailableError, "only on Windows"):
             with _ExcelSession("synthetic.xlsx"):
                 self.fail("The COM body must not run on Linux.")
+
+    def test_missing_pywin32_is_reported_as_excel_unavailable(self):
+        with patch("worker.tnld_lib.delivery.os.name", "nt"), patch.dict(sys.modules, {"win32com.client": None}):
+            with self.assertRaisesRegex(ExcelUnavailableError, "pywin32/win32com"):
+                _ExcelSession("synthetic.xlsx").__enter__()
+
+    def test_excel_activation_failure_is_not_reported_as_workbook_locked(self):
+        fake_client = ModuleType("win32com.client")
+        fake_client.GetActiveObject = Mock(side_effect=RuntimeError("no running Excel"))
+        fake_client.DispatchEx = Mock(side_effect=OSError("Excel.Application class is not registered"))
+        fake_package = ModuleType("win32com")
+        fake_package.__path__ = []
+        fake_package.client = fake_client
+        modules = {"win32com": fake_package, "win32com.client": fake_client}
+        with patch("worker.tnld_lib.delivery.os.name", "nt"), patch.dict(sys.modules, modules):
+            with self.assertRaisesRegex(ExcelUnavailableError, "Excel COM automation"):
+                _ExcelSession("synthetic.xlsx").__enter__()
+
+    def test_workbook_open_failure_is_reported_as_locked(self):
+        app = SimpleNamespace(
+            Visible=None, DisplayAlerts=None, ScreenUpdating=None, Calculation=None,
+            Workbooks=SimpleNamespace(Open=Mock(side_effect=OSError("file is locked"))),
+            Quit=Mock(),
+        )
+        fake_client = ModuleType("win32com.client")
+        fake_client.GetActiveObject = Mock(side_effect=RuntimeError("no running Excel"))
+        fake_client.DispatchEx = Mock(return_value=app)
+        fake_package = ModuleType("win32com")
+        fake_package.__path__ = []
+        fake_package.client = fake_client
+        modules = {"win32com": fake_package, "win32com.client": fake_client}
+        with patch("worker.tnld_lib.delivery.os.name", "nt"), patch.dict(sys.modules, modules):
+            with self.assertRaisesRegex(WorkbookLockedError, "Could not open workbook"):
+                _ExcelSession("synthetic.xlsx").__enter__()
+        app.Quit.assert_called_once()
+
+    def test_read_only_workbook_is_rejected_as_locked(self):
+        workbook = SimpleNamespace(ReadOnly=True, Close=Mock())
+        app = SimpleNamespace(
+            Visible=None, DisplayAlerts=None, ScreenUpdating=None, Calculation=None,
+            Workbooks=SimpleNamespace(Open=Mock(return_value=workbook)),
+            Quit=Mock(),
+        )
+        fake_client = ModuleType("win32com.client")
+        fake_client.GetActiveObject = Mock(side_effect=RuntimeError("no running Excel"))
+        fake_client.DispatchEx = Mock(return_value=app)
+        fake_package = ModuleType("win32com")
+        fake_package.__path__ = []
+        fake_package.client = fake_client
+        modules = {"win32com": fake_package, "win32com.client": fake_client}
+        with patch("worker.tnld_lib.delivery.os.name", "nt"), patch.dict(sys.modules, modules):
+            with self.assertRaisesRegex(WorkbookLockedError, "opened read-only"):
+                _ExcelSession("synthetic.xlsx").__enter__()
+        workbook.Close.assert_called_once_with(SaveChanges=False)
+        app.Quit.assert_called_once()
 
     @unittest.skipUnless(os.name == "nt", "Excel COM integration skipped on Linux/cloud; Windows Excel is required.")
     def test_windows_excel_com_integration_placeholder(self):

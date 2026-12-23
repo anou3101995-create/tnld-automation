@@ -147,6 +147,15 @@ class DailyParsingTests(unittest.TestCase):
         self.assertTrue({"LRT30_QTY_MISMATCH", "INVOICE_LENGTH", "DENSITY_OUTLIER"}.issubset(found))
         self.assertIn("INVALID_DATE", codes(validate_row(base, period="2027-01")))
 
+    def test_zero_quantity_with_nonzero_lrt30_is_a_mismatch(self):
+        base = {
+            "truck": "TEST-0001", "refinery": "Thailoil", "delivery_no": "DEL-00001",
+            "invoice_no": "1234567890", "product": "REGULAR", "quantity_l": 0,
+            "lrt30_l": 1, "den_orig": 0.8231, "loaded_date": "2026-12-21",
+            "received_date": "2026-12-21", "date_s": "2026-12-21", "remark": "Synthetic",
+        }
+        self.assertIn("LRT30_QTY_MISMATCH", codes(validate_row(base)))
+
     def test_duplicate_serial_invoice_delivery_and_existing_invoice(self):
         base = {"serial_no": "1", "invoice_no": "1234567890", "delivery_no": "D-1"}
         flags = validate_row(base, duplicate_serial=True, duplicate_invoice=True, duplicate_delivery=True)
