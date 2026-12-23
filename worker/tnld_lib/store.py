@@ -69,6 +69,17 @@ ROW_INPUT_COLUMNS = set(ROW_COLUMNS) - {
     "transit_row",
 }
 LINEAGE_COLUMNS = {"summary_row", "operation_row", "transit_row"}
+TEXT_DEFAULTS = {
+    "source_workbook": "",
+    "truck": "",
+    "refinery": "",
+    "delivery_no": "",
+    "invoice_no": "",
+    "product": "",
+    "remark": "",
+    "po": "",
+    "im4": "",
+}
 
 
 def _now() -> str:
@@ -158,14 +169,11 @@ class Store:
         batch_id: str,
         period: str,
         rows: list[dict],
-        status: str = "pending",
+        status: str | None = None,
     ) -> list[dict]:
-        """Insert or update each row by its unique source_fingerprint."""
-        self._validate_status(status)
+        """Insert or update rows by fingerprint without resetting review state."""
         enriched: list[dict] = []
         columns = sorted(ROW_INPUT_COLUMNS)
-        update_columns = columns + ["batch_id", "period", "run_at", "status", "flags_json"]
-        update_sql = ", ".join(f"{column} = excluded.{column}" for column in update_columns)
         insert_columns = [
             "batch_id",
             "period",
@@ -175,12 +183,6 @@ class Store:
             "flags_json",
         ]
         placeholders = ", ".join("?" for _ in insert_columns)
-        sql = (
-            f"INSERT INTO daily_rows ({', '.join(insert_columns)}) "
-            f"VALUES ({placeholders}) "
-            f"ON CONFLICT(source_fingerprint) DO UPDATE SET {update_sql} "
-            "RETURNING id"
-        )
 
         try:
             with self._connection:
@@ -188,14 +190,50 @@ class Store:
                     fingerprint = row.get("source_fingerprint")
                     if not isinstance(fingerprint, str) or not fingerprint.strip():
                         raise ValueError("Each row requires a non-empty source_fingerprint")
-                    values_by_column = {key: row.get(key) for key in columns}
+                    values_by_column = {}
+                    for column in columns:
+                        value = row.get(column)
+                        if value is None and column in TEXT_DEFAULTS:
+                            value = TEXT_DEFAULTS[column]
+                        values_by_column[column] = value
+                    row_status_explicit = status is not None or "status" in row
+                    row_status = status if status is not None else row.get("status", "pending")
+                    if row_status is None:
+                        row_status = "pending"
+                    self._validate_status(row_status)
+                    flags_explicit = "flags_json" in row or "flags" in row
+                    if "flags_json" in row:
+                        flags_value = row["flags_json"]
+                    elif "flags" in row:
+                        flags_value = row["flags"]
+                    else:
+                        flags_value = "[]"
+                    if not isinstance(flags_value, str):
+                        flags_value = json.dumps(flags_value, ensure_ascii=False)
+                    if flags_value is None:
+                        flags_value = "[]"
+
+                    update_columns = list(columns)
+                    if row_status_explicit:
+                        update_columns.append("status")
+                    if flags_explicit:
+                        update_columns.append("flags_json")
+                    update_sql = ", ".join(
+                        f"{column} = excluded.{column}" for column in update_columns
+                    )
+                    sql = (
+                        f"INSERT INTO daily_rows ({', '.join(insert_columns)}) "
+                        f"VALUES ({placeholders}) "
+                        f"ON CONFLICT(source_fingerprint) DO UPDATE SET {update_sql} "
+                        "RETURNING id"
+                    )
                     values = [
                         batch_id,
                         period,
                         _now(),
                         *(values_by_column[column] for column in columns),
-                        status,
-                        row.get("flags_json", "[]"),
+                        row_status,
+                        flags_value,
                     ]
                     result = self._connection.execute(sql, values).fetchone()
                     enriched.append({**row, "id": int(result[0]), "batch_id": batch_id, "period": period})

@@ -10,6 +10,8 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
+import stat
 from typing import Any
 
 
@@ -196,7 +198,16 @@ def _check_xlsx(path: Path, errors: list[str], warnings: list[str]) -> None:
         if "Transit operation to TNLD" in names:
             transit = workbook["Transit operation to TNLD"]
             for row_number in (5, 6, 7):
-                transit_rows[row_number] = [cell.value for cell in transit[row_number]]
+                transit_rows[row_number] = list(
+                    next(
+                        transit.iter_rows(
+                            min_row=row_number,
+                            max_row=row_number,
+                            values_only=True,
+                        ),
+                        (),
+                    )
+                )
         calculation = getattr(getattr(workbook, "calculation", None), "calcMode", None) or "auto"
         _check_names(
             names,
@@ -263,16 +274,26 @@ def _check_xls_com(path: Path, errors: list[str], warnings: list[str]) -> None:
 
 def _period_path(path_value: str, source_period: str, target_period: str) -> str:
     raw = str(path_value)
-    if "{period}" in raw:
-        return raw.format(period=target_period, year=target_period[:4], month=target_period[5:])
-    if source_period in raw:
-        return raw.replace(source_period, target_period)
-    source_year, source_month = source_period.split("-")
-    target_year, target_month = target_period.split("-")
-    if source_year in raw and source_month in raw:
-        return raw.replace(source_year, target_year).replace(source_month, target_month)
-    path = Path(raw)
-    return str(path.with_name(f"{path.stem}-{target_period}{path.suffix}"))
+    replacements = {
+        "{period}": target_period,
+        "{year}": target_period[:4],
+        "{month}": target_period[5:],
+    }
+    if any(token in raw for token in replacements):
+        for token, replacement in replacements.items():
+            raw = raw.replace(token, replacement)
+        return raw
+
+    source_token = re.compile(rf"(?<![A-Za-z0-9]){re.escape(source_period)}(?![A-Za-z0-9])")
+    if source_token.search(raw):
+        return source_token.sub(target_period, raw)
+    target_token = re.compile(rf"(?<![A-Za-z0-9]){re.escape(target_period)}(?![A-Za-z0-9])")
+    if target_token.search(raw):
+        return raw
+    raise ValueError(
+        f"Cannot derive rollover path from {raw!r}: use {{period}}, {{year}}, or {{month}} "
+        f"placeholders, an exact {source_period} period token, or an explicit target-period path"
+    )
 
 
 def new_month(config: dict, period: str, template_path: str) -> dict:
@@ -309,19 +330,24 @@ def new_month(config: dict, period: str, template_path: str) -> dict:
         elif key in config:
             entry[key] = config[key]
 
-    # The supplied template determines the new delivery workbook name; transit and
-    # sync destinations are derived from the closest preceding period's config.
-    entry["delivery"] = _period_path(str(template_path), source_period, period)
-    for key in ("transit", "sync_copies", "archive_dir"):
-        if key not in source_entry:
-            return {"ok": False, "period": period, "config": deepcopy(config), "created": [], "errors": [f"Source period {source_period} is missing required config field {key!r}"]}
-        value = source_entry[key]
-        if key == "sync_copies":
-            if not isinstance(value, list):
-                return {"ok": False, "period": period, "config": deepcopy(config), "created": [], "errors": [f"Source period {source_period} field 'sync_copies' must be a list"]}
-            entry[key] = [_period_path(path, source_period, period) for path in value]
-        else:
-            entry[key] = _period_path(value, source_period, period)
+    # The supplied template determines the new delivery workbook name; other
+    # paths must have explicit period tokens rather than guessed filename edits.
+    try:
+        entry["delivery"] = _period_path(str(template_path), source_period, period)
+        for key in ("transit", "sync_copies", "archive_dir"):
+            if key not in source_entry:
+                return {"ok": False, "period": period, "config": deepcopy(config), "created": [], "errors": [f"Source period {source_period} is missing required config field {key!r}"]}
+            value = source_entry[key]
+            if key == "sync_copies":
+                if isinstance(value, str):
+                    value = [value]
+                if not isinstance(value, list):
+                    return {"ok": False, "period": period, "config": deepcopy(config), "created": [], "errors": [f"Source period {source_period} field 'sync_copies' must be a string or list"]}
+                entry[key] = [_period_path(path, source_period, period) for path in value]
+            else:
+                entry[key] = _period_path(value, source_period, period)
+    except ValueError as exc:
+        return {"ok": False, "period": period, "config": deepcopy(config), "created": [], "errors": [str(exc)]}
 
     updated = deepcopy(config)
     updated["periods"][period] = entry
@@ -330,7 +356,7 @@ def new_month(config: dict, period: str, template_path: str) -> dict:
 
 
 def close_month(config: dict, period: str) -> dict:
-    """Copy configured period files into an archive with SHA-256; never delete sources."""
+    """Snapshot configured period files and any local SQLite ledger read-only."""
     try:
         _validate_period(period)
     except PeriodError as exc:
@@ -342,32 +368,56 @@ def close_month(config: dict, period: str) -> dict:
     if not archive_value:
         return {"ok": False, "period": period, "archive_dir": "", "files": [], "errors": [f"Period {period} is missing archive_dir"]}
     archive_dir = Path(str(archive_value)).expanduser()
+    sync_value = entry.get("sync_copies") or []
+    if isinstance(sync_value, str):
+        sync_value = [sync_value]
+    if not isinstance(sync_value, (list, tuple)):
+        return {"ok": False, "period": period, "archive_dir": str(archive_dir), "files": [], "errors": ["sync_copies must be a path string or a list of paths"]}
+    source_values = [entry.get("delivery"), entry.get("transit"), *sync_value]
+    configured_sources = [Path(str(value)).expanduser() for value in source_values if value]
+    if not configured_sources:
+        return {"ok": False, "period": period, "archive_dir": str(archive_dir), "files": [], "errors": [f"No archive source files configured for period {period}"]}
+
+    ledger_sources = _ledger_paths(config)
+    all_sources = configured_sources + [path for path in ledger_sources if path not in configured_sources]
+    missing = [path for path in all_sources if not path.is_file()]
+    if missing:
+        return {
+            "ok": False,
+            "period": period,
+            "archive_dir": str(archive_dir),
+            "files": [],
+            "errors": [f"Archive source not found: {path}" for path in missing],
+        }
+
     errors: list[str] = []
     archived: list[dict[str, str]] = []
-    sources = [entry.get("delivery"), entry.get("transit"), *(entry.get("sync_copies") or [])]
-    for source_value in sources:
-        if not source_value:
-            continue
-        source = Path(str(source_value)).expanduser()
-        if not source.is_file():
-            errors.append(f"Archive source not found: {source}")
-            continue
+    try:
+        archive_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return {"ok": False, "period": period, "archive_dir": str(archive_dir), "files": [], "errors": [f"Could not create archive directory: {exc}"]}
+
+    for source in all_sources:
         try:
-            source_hash = _sha256(source)
-            archive_dir.mkdir(parents=True, exist_ok=True)
-            destination = archive_dir / source.name
-            suffix = 1
-            while destination.exists() and _sha256(destination) != source_hash:
-                destination = archive_dir / f"{source.stem}-{suffix}{source.suffix}"
-                suffix += 1
+            destination = _archive_destination(archive_dir, source)
             if not destination.exists():
-                shutil.copy2(source, destination)
+                if source in ledger_sources:
+                    _sqlite_snapshot(source, destination)
+                else:
+                    shutil.copy2(source, destination)
             copied_hash = _sha256(destination)
-            if copied_hash != source_hash:
+            if source in ledger_sources:
+                with sqlite3.connect(str(destination)) as snapshot_connection:
+                    integrity = snapshot_connection.execute("PRAGMA integrity_check").fetchone()[0]
+                if integrity != "ok":
+                    errors.append(f"SQLite archive integrity check failed for {source}: {integrity}")
+                    continue
+            elif copied_hash != _sha256(source):
                 errors.append(f"Archive SHA-256 mismatch for {source}")
                 continue
+            destination.chmod(destination.stat().st_mode & ~stat.S_IWUSR & ~stat.S_IWGRP & ~stat.S_IWOTH)
             archived.append({"path": str(destination), "sha256": copied_hash})
-        except OSError as exc:
+        except (OSError, sqlite3.Error) as exc:
             errors.append(f"Could not archive {source}: {exc}")
     return {
         "ok": not errors and bool(archived),
@@ -376,6 +426,49 @@ def close_month(config: dict, period: str) -> dict:
         "files": archived,
         "errors": errors,
     }
+
+
+def _ledger_paths(config: dict) -> list[Path]:
+    candidates: list[Path] = []
+    for key in ("ledger_db", "database_path", "sqlite_path"):
+        value = config.get(key)
+        if value:
+            candidates.append(Path(str(value)).expanduser())
+    data_dir = config.get("data_dir")
+    if data_dir:
+        directory = Path(str(data_dir)).expanduser()
+        candidates.extend(directory.glob("*.db"))
+        candidates.extend(directory.glob("*.sqlite"))
+        candidates.extend(directory.glob("*.sqlite3"))
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for path in candidates:
+        key = str(path.resolve())
+        if path.is_file() and key not in seen:
+            unique.append(path)
+            seen.add(key)
+    return unique
+
+
+def _archive_destination(archive_dir: Path, source: Path) -> Path:
+    destination = archive_dir / source.name
+    suffix = 1
+    source_hash = _sha256(source)
+    while destination.exists() and _sha256(destination) != source_hash:
+        destination = archive_dir / f"{source.stem}-{suffix}{source.suffix}"
+        suffix += 1
+    return destination
+
+
+def _sqlite_snapshot(source: Path, destination: Path) -> None:
+    source_connection = sqlite3.connect(str(source))
+    destination_connection = sqlite3.connect(str(destination))
+    try:
+        source_connection.backup(destination_connection)
+        destination_connection.commit()
+    finally:
+        destination_connection.close()
+        source_connection.close()
 
 
 def _sha256(path: Path) -> str:

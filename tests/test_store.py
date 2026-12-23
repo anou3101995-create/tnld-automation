@@ -69,6 +69,45 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(rows[0]["remark"], "updated synthetic remark")
         self.assertEqual(self.store.known_fingerprints("2027-01"), {"fp-test-0001"})
 
+    def test_bare_txrow_without_source_workbook_uses_empty_default(self) -> None:
+        row = self.sample_row()
+        row.pop("source_workbook")
+        inserted = self.store.put_rows(self.batch_id, "2027-01", [row])[0]
+        stored = self.store.get_rows(period="2027-01")[0]
+        self.assertEqual(inserted["truck"], "TEST-0001")
+        self.assertEqual(stored["source_workbook"], "")
+
+    def test_conflict_preserves_review_state_flags_and_lineage(self) -> None:
+        flags = [{"code": "SYNTHETIC_REVIEW", "field": "remark"}]
+        row = self.sample_row()
+        row["flags"] = flags
+        self.store.put_rows(self.batch_id, "2027-01", [row])
+        stored = self.store.get_rows(period="2027-01")[0]
+        self.assertEqual(json.loads(stored["flags_json"]), flags)
+
+        self.store.set_status(
+            "fp-test-0001",
+            "verified",
+            flags_json=json.dumps(flags, ensure_ascii=False),
+            summary_row=22,
+            operation_row=23,
+            transit_row=24,
+        )
+        update = self.sample_row()
+        update["remark"] = "refreshed synthetic remark"
+        self.store.put_rows(self.batch_id, "2027-01", [update])
+        after_conflict = self.store.get_rows(period="2027-01")[0]
+        self.assertEqual(after_conflict["status"], "verified")
+        self.assertEqual(json.loads(after_conflict["flags_json"]), flags)
+        self.assertEqual(
+            (after_conflict["summary_row"], after_conflict["operation_row"], after_conflict["transit_row"]),
+            (22, 23, 24),
+        )
+        self.assertEqual(after_conflict["remark"], "refreshed synthetic remark")
+
+        self.store.set_status("fp-test-0001", "verified", summary_row=25)
+        self.assertEqual(self.store.get_rows(period="2027-01")[0]["summary_row"], 25)
+
     def test_status_and_row_lineage_are_persisted(self) -> None:
         self.store.put_rows(self.batch_id, "2027-01", [self.sample_row()])
         self.store.set_status(
