@@ -26,11 +26,11 @@ _HEADER_ALIASES: dict[str, tuple[str, ...]] = {
     "product": ("product",),
     "quantity_l": ("quantityltrs", "quantityltr", "quantityliters", "quantityliter", "quantity"),
     "lrt30_l": ("lrt30c", "lrt30", "lrt30degrees", "lrt30l"),
-    "temp_orig": ("temporig", "temperatureorig", "temporiginal"),
+    "temp_orig": ("temporig", "temporigin", "temperatureorig", "temporiginal", "tempo"),
     "den_orig": ("denobsorigin", "denobsorig", "densityorigin", "densityorig", "denorig"),
     "loaded_date": ("loadeddate", "loadingdate"),
     "received_date": ("receiveddate", "received"),
-    "temp_recv": ("tempreceive", "tempreceived", "temprecv", "tempreceivec"),
+    "temp_recv": ("tempreceive", "tempreceived", "temprecv", "tempreceivec", "temp", "temperature", "temprev"),
     "den_recv": ("denobsreceive", "denobsreceived", "denobsrecv", "densityreceive", "denrecv"),
     "remark": ("remark", "remarks"),
     "po": ("pono", "po", "purchaseorder"),
@@ -296,7 +296,17 @@ def parse_daily_sheet(name: str, grid: list[list]) -> list[dict]:
             values[field] = to_number(raw.get(field))
         for field in _DATE_FIELDS:
             parsed = to_date(raw.get(field))
+            if field == "date_s" and parsed is not None and parsed.year < 2000:
+                # A typo such as "10.2026" is read by openpyxl as an Excel
+                # serial (1900-01-10); treat it as missing and fall back below.
+                parsed = None
             values[field] = parsed.isoformat() if parsed else None
+        if not values.get("date_s"):
+            fallback = to_date(values.get("received_date"))
+            if fallback is None:
+                fallback = parse_sheet_name(name).get("sheet_date")
+            if fallback is not None:
+                values["date_s"] = fallback.isoformat()
         for field in ("refinery", "po", "im4", "date_s"):
             if values.get(field) not in (None, ""):
                 carry[field] = values[field]

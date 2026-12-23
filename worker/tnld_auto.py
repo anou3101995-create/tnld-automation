@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """TNLD daily Excel automation worker CLI (docs/INTERFACES.md section 9).
 
-Commands: status, precheck, run, verify, export, new-month, close-month.
+Commands: status, precheck, run, verify, export, seed-baseline, new-month,
+close-month.
 Every command prints ONE JSON object to stdout and supports ``--json``.
 ``ok=false`` exits with code 1 (the JSON is still printed).
 
@@ -11,7 +12,9 @@ Safety rules implemented here (docs/PLAN.md 7.2/7.3):
 - Blocking validation flags stop the batch before any backup/write/ledger
   change. ``run --accept-flags`` is the explicit Owner-confirmed override:
   values are never corrected or guessed; accepted rows are stored as
-  ``flagged`` with the flags kept in flags_json.
+  ``flagged`` with the flags kept in flags_json. ``--hold-sheet NAME``
+  (repeatable) keeps the named sheets unwritten even under --accept-flags, so
+  those rows stay new/flagged for the Owner instead of being appended.
 - Backups of Delivery, Transit and every sync copy are made before writing.
 - Any writer or verification failure restores every touched file from those
   backups; rows are recorded as ``failed`` only if the ledger was reached.
@@ -268,6 +271,45 @@ def _summary_existing_invoices(delivery_path: str, config: dict) -> set[str]:
             pass
 
 
+def _summary_last_date(delivery_path: str, config: dict):
+    """Return the latest date written in the period's summary sheet (col S).
+
+    Used only by ``seed-baseline``: daily rows on or before this date already
+    exist in the workbooks and must not be appended again on first deployment.
+    """
+    from openpyxl import load_workbook
+
+    wb = load_workbook(delivery_path, data_only=True, read_only=False)
+    try:
+        sheet_name = _summary_sheet_name(list(wb.sheetnames), config)
+        if not sheet_name:
+            return None
+        ws = wb[sheet_name]
+        to_date = _daily_module().to_date
+        last_date = None
+        blanks = 0
+        row_index = 6
+        max_row = int(ws.max_row or 0)
+        while row_index <= max_row:
+            serial = ws.cell(row_index, 1).value
+            refinery = ws.cell(row_index, 4).value
+            invoice = ws.cell(row_index, 6).value
+            date_value = ws.cell(row_index, 19).value
+            if all(v in (None, "") for v in (serial, refinery, invoice, date_value)):
+                blanks += 1
+                if blanks >= 80:
+                    break
+            else:
+                blanks = 0
+                parsed = to_date(date_value)
+                if parsed is not None and (last_date is None or parsed > last_date):
+                    last_date = parsed
+            row_index += 1
+        return last_date
+    finally:
+        wb.close()
+
+
 def _enrich_flags(row: dict) -> list[dict]:
     enriched: list[dict] = []
     for flag in row.get("flags") or []:
@@ -493,8 +535,32 @@ def cmd_run(args, config: dict, cfg_path: Path) -> dict:
             return _run_failure_result("error", batch_id, {"rows": []}, [], [], message, [message])
 
         rows = info["rows"]
-        new_rows = info["new_rows"]
+        all_new_rows = info["new_rows"]
         flags = info["flags"]
+        hold_sheets = {
+            str(s).strip().casefold()
+            for s in (getattr(args, "hold_sheet", None) or [])
+            if str(s).strip()
+        }
+        held_rows = [
+            r for r in all_new_rows if str(r.get("source_sheet") or "").strip().casefold() in hold_sheets
+        ]
+        held_keys = {(str(r.get("source_sheet")), int(r.get("source_row") or 0)) for r in held_rows}
+        held_info = [
+            {
+                "source_sheet": r.get("source_sheet"),
+                "source_row": r.get("source_row"),
+                "fingerprint": r.get("source_fingerprint"),
+                "codes": sorted({str(f.get("code")) for f in (r.get("flags") or [])}),
+            }
+            for r in held_rows
+        ]
+        new_rows = [r for r in all_new_rows if r not in held_rows]
+        write_blocking = [
+            f
+            for f in info["blocking_flags"]
+            if (str(f.get("source_sheet")), int(f.get("source_row") or 0)) not in held_keys
+        ]
 
         def finish_failed(status: str, message: str, errors: list[str], rows_added: int = 0) -> dict:
             try:
@@ -514,6 +580,28 @@ def cmd_run(args, config: dict, cfg_path: Path) -> dict:
                 pass
             return _run_failure_result("locked", batch_id, info, flags, [], message, list(info["locked"]))
         if not new_rows:
+            if held_rows:
+                message = (
+                    f"0 rows written; {len(held_rows)} row(s) from held sheet(s) left for Owner review for {period}"
+                )
+                try:
+                    store.finish_batch(batch_id, "completed", len(rows), 0, [], False, message)
+                except Exception:
+                    pass
+                return {
+                    "ok": True,
+                    "command": "run",
+                    "status": "ok",
+                    "batch_id": batch_id,
+                    "rows_in": len(rows),
+                    "rows_added": 0,
+                    "rows_held": len(held_rows),
+                    "held_rows": held_info,
+                    "flags": flags,
+                    "backup_paths": [],
+                    "verify_ok": False,
+                    "message": message,
+                }
             message = f"0 new rows for {period}; nothing to do"
             try:
                 store.finish_batch(batch_id, "no_new", len(rows), 0, [], False, message)
@@ -526,22 +614,27 @@ def cmd_run(args, config: dict, cfg_path: Path) -> dict:
                 "batch_id": batch_id,
                 "rows_in": len(rows),
                 "rows_added": 0,
+                "rows_held": 0,
                 "flags": [],
                 "backup_paths": [],
                 "verify_ok": False,
                 "message": message,
             }
-        if info["blocking_flags"] and not accept_flags:
+        if write_blocking and not accept_flags:
             message = (
-                f"Blocked by {len(info['blocking_flags'])} blocking flag(s); no workbook was changed. "
+                f"Blocked by {len(write_blocking)} blocking flag(s); no workbook was changed. "
                 "Fix the daily sheet, or after Owner confirmation run 'run --json --accept-flags'."
             )
+            if held_rows:
+                message += f" ({len(held_rows)} row(s) from held sheet(s) excluded from this run.)"
             try:
                 store.finish_batch(batch_id, "flagged", len(rows), 0, [], False, message)
             except Exception:
                 pass
             result = _run_failure_result("flag", batch_id, info, flags, [], message, [])
             result["ok"] = False
+            result["rows_held"] = len(held_rows)
+            result["held_rows"] = held_info
             return result
 
         delivery_path = info["delivery_path"]
@@ -754,10 +847,12 @@ def cmd_run(args, config: dict, cfg_path: Path) -> dict:
                 message += " | ROLLBACK PROBLEMS: " + "; ".join(rollback_problems)
             return finish_failed("error", message, [ledger_error] + rollback_problems)
 
-        accepted = len(info["blocking_flags"])
+        accepted = len(write_blocking)
         message = f"{len(new_rows)} row(s) written and verified for {period}"
         if accepted:
             message += f" ({accepted} Owner-accepted flag(s) recorded as flagged)"
+        if held_rows:
+            message += f"; {len(held_rows)} row(s) held for Owner review (not written)"
         store.finish_batch(
             batch_id,
             "completed",
@@ -774,6 +869,8 @@ def cmd_run(args, config: dict, cfg_path: Path) -> dict:
             "batch_id": batch_id,
             "rows_in": len(rows),
             "rows_added": len(new_rows),
+            "rows_held": len(held_rows),
+            "held_rows": held_info,
             "flags": flags,
             "backup_paths": backup_paths,
             "verify_ok": True,
@@ -923,6 +1020,105 @@ def cmd_verify(args, config: dict, cfg_path: Path) -> dict:
     }
 
 
+def cmd_seed_baseline(args, config: dict, cfg_path: Path) -> dict:
+    """Record daily rows already present in the workbooks as ledger baseline.
+
+    Nothing is written to Excel. Daily rows dated on or before the latest date
+    already in the Delivery summary sheet are recorded as ``verified`` so the
+    first automated run only picks up rows that are genuinely new.
+    """
+    period = _resolve_period(config, getattr(args, "period", None))
+    entry = _entry(config, period)
+    delivery_path = str(Path(str(entry["delivery"])).expanduser())
+    base = {
+        "ok": False,
+        "command": "seed-baseline",
+        "period": period,
+        "status": "error",
+        "through": None,
+        "rows_total": 0,
+        "baseline_rows": 0,
+        "seeded": 0,
+        "already_known": 0,
+        "future_rows": 0,
+        "batch_id": None,
+        "csv_rows": 0,
+        "errors": [],
+    }
+    if not os.path.isfile(delivery_path):
+        base["errors"] = [f"Delivery workbook not found: {delivery_path}"]
+        return base
+    daily_mod = _daily_module()
+    try:
+        last_date = _summary_last_date(delivery_path, config)
+    except Exception as exc:
+        base["errors"] = [f"Cannot read the summary sheet: {type(exc).__name__}: {exc}"]
+        return base
+    if last_date is None:
+        base["errors"] = ["No dated row was found in the Delivery summary; cannot decide which daily rows are already written"]
+        return base
+    base["through"] = last_date.isoformat()
+    try:
+        parsed = daily_mod.read_delivery_rows(delivery_path, period)
+    except Exception as exc:
+        base["errors"] = [f"Cannot read daily sheets: {type(exc).__name__}: {exc}"]
+        return base
+    rows = list(parsed.get("rows") or [])
+    base["rows_total"] = len(rows)
+    to_date = daily_mod.to_date
+    baseline: list[dict] = []
+    for row in rows:
+        received = to_date(row.get("date_s")) or to_date(row.get("received_date"))
+        if received is not None and received <= last_date:
+            baseline.append(row)
+    base["baseline_rows"] = len(baseline)
+    base["future_rows"] = len(rows) - len(baseline)
+
+    store = _open_store(config)
+    try:
+        known = store.known_fingerprints(period)
+        seeds = [row for row in baseline if row.get("source_fingerprint") not in known]
+        base["already_known"] = len(baseline) - len(seeds)
+        if seeds:
+            batch_id = store.begin_batch("baseline", period)
+            base["batch_id"] = batch_id
+            try:
+                ledger_rows = [
+                    {**row, "source_workbook": delivery_path, "status": "verified"}
+                    for row in seeds
+                ]
+                store.put_rows(batch_id, period, ledger_rows, status=None)
+                csv_path = _data_dir(config) / "register.csv"
+                base["csv_rows"] = store.export_csv(str(csv_path), period=period)
+                store.finish_batch(
+                    batch_id,
+                    "completed",
+                    len(rows),
+                    len(seeds),
+                    [],
+                    False,
+                    f"Baseline: {len(seeds)} existing daily row(s) through {last_date.isoformat()} recorded as already written; no workbook was changed",
+                )
+            except Exception as exc:
+                try:
+                    store.finish_batch(
+                        batch_id, "failed", len(rows), 0, [], False, f"Baseline failed: {type(exc).__name__}: {exc}"
+                    )
+                except Exception:
+                    pass
+                base["errors"] = [f"Baseline failed: {type(exc).__name__}: {exc}"]
+                return base
+            base["seeded"] = len(seeds)
+    except Exception as exc:
+        base["errors"] = [f"Baseline failed: {type(exc).__name__}: {exc}"]
+        return base
+    finally:
+        store.close()
+    base["ok"] = True
+    base["status"] = "ok"
+    return base
+
+
 def cmd_export(args, config: dict, cfg_path: Path) -> dict:
     period = _resolve_period(config, getattr(args, "period", None))
     csv_arg = getattr(args, "csv", None)
@@ -989,6 +1185,7 @@ COMMANDS = {
     "run": cmd_run,
     "verify": cmd_verify,
     "export": cmd_export,
+    "seed-baseline": cmd_seed_baseline,
     "new-month": cmd_new_month,
     "close-month": cmd_close_month,
 }
@@ -1020,6 +1217,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("run", help="backup, write Delivery/Transit, sync, verify and update the ledger")
     _add_common(p, suppress=True)
     p.add_argument("--accept-flags", action="store_true", help="Owner-confirmed: write flagged rows unchanged and record them as flagged")
+    p.add_argument("--hold-sheet", action="append", default=[], help="repeatable: leave rows from this source sheet unwritten for Owner review (even with --accept-flags)")
     p.add_argument("--trigger", default="cli", help="batch trigger label recorded in the ledger (default: cli)")
     p.set_defaults(handler=cmd_run)
 
@@ -1031,6 +1229,10 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(p, suppress=True)
     p.add_argument("--csv", default=None, help="CSV destination (default: <data_dir>/register.csv)")
     p.set_defaults(handler=cmd_export)
+
+    p = sub.add_parser("seed-baseline", help="record daily rows already present in the workbooks as ledger baseline (read-only on Excel)")
+    _add_common(p, suppress=True)
+    p.set_defaults(handler=cmd_seed_baseline)
 
     p = sub.add_parser("new-month", help="validate a template and add the next period to config.json")
     _add_common(p, suppress=True)
@@ -1059,6 +1261,7 @@ def _error_defaults(payload: dict, command: str | None) -> dict:
         payload.setdefault("batch_id", None)
         payload.setdefault("rows_in", 0)
         payload.setdefault("rows_added", 0)
+        payload.setdefault("rows_held", 0)
         payload.setdefault("flags", [])
         payload.setdefault("backup_paths", [])
         payload.setdefault("verify_ok", False)
@@ -1073,6 +1276,11 @@ def _error_defaults(payload: dict, command: str | None) -> dict:
     if command == "export":
         payload.setdefault("csv", None)
         payload.setdefault("rows", 0)
+    if command == "seed-baseline":
+        payload.setdefault("period", None)
+        payload.setdefault("status", "error")
+        payload.setdefault("through", None)
+        payload.setdefault("seeded", 0)
     if command == "new-month":
         payload.setdefault("period", None)
         payload.setdefault("created", [])
