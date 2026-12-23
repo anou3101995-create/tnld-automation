@@ -18,14 +18,20 @@ from tnld_lib.transit import plan_transit_groups, transit_rows_from_computed  # 
 from tnld_lib.verify import (  # noqa: E402
     CHECK_NAMES,
     aggregate_checks,
+    check_borders_static,
     check_old_rows_unchanged_static,
+    check_old_transit_unchanged_static,
     check_sync_copies,
     check_transit_layout_static,
     is_v_formula_intact,
+    is_v_nested_if_shape,
+    normalize_sync_copies,
     values_equal,
     verify_after_write,
     verify_static,
 )
+from tnld_lib.excel import file_snapshot, verify_saved_on_disk  # noqa: E402
+from tnld_lib.transit import _set_border, _XL_CONTINUOUS, _XL_WEIGHT_MEDIUM, _XL_WEIGHT_THIN  # noqa: E402
 
 from test_transit import SUPPLY_MAP, computed_for, synthetic_19_rows  # noqa: E402
 
@@ -40,28 +46,65 @@ def full_static_kwargs(tmpdir):
     for entry in transit:
         row_vals = {chr(ord("A") + c - 1): entry["cells"][chr(ord("A") + c - 1)] for c in range(1, 27)}
         transit_values.append(row_vals)
+    # transit_values B..Y will be rebuilt from complete operation values below
     # Transit A is a date object; Operation has no date col -- mapping B..Y
     # is what transit_values_match_operation compares.
-    src = Path(tmpdir) / "src.xlsx"
-    dst = Path(tmpdir) / "dst.xlsx"
+    src = Path(tmpdir) / "transit.xlsx"
+    dst = Path(tmpdir) / "transit-copy.xlsx"
     src.write_bytes(b"synthetic-workbook-bytes")
     sync_copy(str(src), str(dst), tmpdir)
+    # Complete operation rows: all inputs (incl H..K=OK) + computed non-empty.
+    complete_values = []
+    for v in values:
+        row = dict(v)
+        row.update({"f": 30.0, "g": 0.84, "h": "OK", "i": "OK", "j": "OK", "k": "OK",
+                    "n": 29.5, "o": 0.8395, "e": "x", "m": "x", "p": "x", "q": "x",
+                    "r": "x", "s": "x", "t": "x", "u": "x", "v": "x", "w": "x"})
+        complete_values.append(row)
+    nested = '=IF(L2<0,IF(L2<-100,"big loss","loss"),"gain")'
+    border_readings = {}
+    for block in plan["borders"]:
+        f, l = block["first_row"], block["last_row"]
+        for kind in ("top", "bottom", "left", "right"):
+            border_readings[(f, l, kind)] = (1, -4138)  # LS=continuous, W=medium
+        if l > f:
+            border_readings[(f, l, "inside_vertical")] = (1, 2)
+            border_readings[(f, l, "inside_horizontal")] = (1, 2)
+        for sep in block["separators"]:
+            border_readings[(f, l, f"sep:{sep['after_row']}")] = (1, 2)
+    old_transit = {"values": [{"A": date(2026, 12, 20), "B": "OLD"}],
+                   "merges": [(140, 141, "A")],
+                   "borders": {(140, 141, "bottom"): (1, -4138)}}
+    import copy as _copy
+    transit_path = str(src)
+    # Rebuild Transit B..Y from complete Operation values (A..X -> B..Y)
+    for idx, entry in enumerate(transit):
+        for c in range(24):
+            transit_values[idx][chr(ord("B") + c)] = complete_values[idx][chr(ord("a") + c)]
     return {
         "expected_rows": 19,
-        "operation_values": values,
+        "row_map": [{"operation_row": 149 + i, "transit_row": 148 + i, "delivery_row": 146 + i} for i in range(19)],
+        "operation_values": complete_values,
         "transit_values": transit_values,
-        "v_formulas": ['=IF(L2<0,"loss","gain")'] * 19,
+        "v_formulas": [nested] * 19,
+        "old_v_formulas": [nested, nested],
         "calculation": -4105,
         "old_before": [{"A": "OLD-1", "C": 1.5}],
         "old_after": [{"A": "OLD-1", "C": 1.5}],
+        "old_transit_before": _copy.deepcopy(old_transit),
+        "old_transit_after": _copy.deepcopy(old_transit),
         "pttlao_before": [{"A": "PTT-OLD"}],
         "pttlao_after": [{"A": "PTT-OLD"}],
         "layout": {
             "merged_ranges": [(m["first"], m["last"], m["column"]) for m in plan["merges"]],
             "row_heights": {148 + i: 27 for i in range(19)},
             "plan": plan,
+            "border_readings": border_readings,
         },
-        "sync_copies": [(str(src), str(dst))],
+        "border_readings": border_readings,
+        "expected_transit_rows": transit,
+        "sync_copies": [str(dst)],  # contract list[str] of copy paths
+        "transit_path": transit_path,
         "delivery_rows_added": True,
     }
 
@@ -114,7 +157,7 @@ class TestVerifyStatic(unittest.TestCase):
     def test_typed_v_value_fails_formula_check(self):
         with tempfile.TemporaryDirectory() as tmp:
             kwargs = full_static_kwargs(tmp)
-            kwargs["v_formulas"] = ['=IF(A1,"x","y")'] * 18 + [12345]
+            kwargs["v_formulas"] = ['=IF(L2<0,IF(L2<-9,"a","b"),"c")'] * 18 + [12345]
             result = verify_static(**kwargs)
             self.assertFalse(result["ok"])
 
@@ -145,7 +188,9 @@ class TestVerifyStatic(unittest.TestCase):
 
 class TestStaticHelpers(unittest.TestCase):
     def test_is_v_formula_intact(self):
-        self.assertTrue(is_v_formula_intact('=IF(L2<0,"loss","gain")'))
+        self.assertTrue(is_v_formula_intact('=IF(L2<0,IF(L2<-9,"a","b"),"c")'))
+        self.assertFalse(is_v_formula_intact('=IF(L2<0,"loss","gain")'))  # single IF != nested
+        self.assertTrue(is_v_nested_if_shape('=IF(L2<0,IF(L2<-9,"a","b"),"c")'))
         self.assertFalse(is_v_formula_intact("12345"))
         self.assertFalse(is_v_formula_intact(None))
         self.assertFalse(is_v_formula_intact(""))
@@ -188,6 +233,123 @@ class TestStaticHelpers(unittest.TestCase):
             info = backup_file(str(src), str(Path(tmp) / "backups"))
             self.assertEqual(info["sha256"], sha256_file(str(src)))
             self.assertTrue(Path(info["dst"]).is_file())
+
+
+class TestReviewFixes(unittest.TestCase):
+    def test_border_constants_line_style_vs_weight(self):
+        self.assertEqual(_XL_CONTINUOUS, 1)
+        self.assertEqual(_XL_WEIGHT_MEDIUM, -4138)
+        self.assertEqual(_XL_WEIGHT_THIN, 2)
+
+    def test_set_border_uses_continuous_and_weight(self):
+        class FakeBorder:
+            LineStyle = None
+            Weight = None
+        class FakeRange:
+            def __init__(self): self.b = FakeBorder()
+            def Borders(self, idx): return self.b
+        rng = FakeRange()
+        _set_border(rng, 8, "medium")
+        self.assertEqual((rng.b.LineStyle, rng.b.Weight), (1, -4138))
+        _set_border(rng, 8, "thin")
+        self.assertEqual((rng.b.LineStyle, rng.b.Weight), (1, 2))
+
+    def test_borders_static_medium_requires_weight_not_linestyle(self):
+        rows = synthetic_19_rows()
+        transit = transit_rows_from_computed(computed_for(rows), rows, SUPPLY_MAP)
+        plan = plan_transit_groups(transit, 148, SUPPLY_MAP)
+        readings = {}
+        for block in plan["borders"]:
+            f, l = block["first_row"], block["last_row"]
+            for kind in ("top", "bottom", "left", "right"):
+                readings[(f, l, kind)] = (1, -4138)
+            if l > f:
+                readings[(f, l, "inside_vertical")] = (1, 2)
+                readings[(f, l, "inside_horizontal")] = (1, 2)
+            for sep in block["separators"]:
+                readings[(f, l, f"sep:{sep['after_row']}")] = (1, 2)
+        self.assertTrue(check_borders_static(readings, plan)["ok"])
+        # LineStyle=-4138 (old bug) must FAIL
+        bad = dict(readings)
+        bad[(148, 152, "top")] = (-4138, 2)
+        self.assertFalse(check_borders_static(bad, plan)["ok"])
+        # Missing thin grid must fail unverified
+        missing = dict(readings)
+        del missing[(148, 152, "inside_vertical")]
+        res = check_borders_static(missing, plan)
+        self.assertFalse(res["ok"])
+        self.assertIn("unverified", res["detail"])
+
+    def test_old_transit_changed_detected(self):
+        before = {"values": [{"A": 1}], "merges": [(1, 2, "A")], "borders": {(1, 2, "bottom"): (1, -4138)}}
+        after = {"values": [{"A": 1}], "merges": [(1, 2, "A")], "borders": {(1, 2, "bottom"): (1, 2)}}
+        self.assertFalse(check_old_transit_unchanged_static(before, after)["ok"])
+        self.assertFalse(check_old_transit_unchanged_static(None, after)["ok"])
+
+    def test_sync_copies_contract_list_of_str(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "transit.xlsx"
+            dst = Path(tmp) / "transit-copy.xlsx"
+            src.write_bytes(b"same")
+            dst.write_bytes(b"same")
+            pairs = normalize_sync_copies([str(dst)], str(src), None)
+            self.assertEqual(pairs, [(str(src), str(dst))])
+            self.assertTrue(check_sync_copies(pairs)["ok"])
+            # bare list[str] without any source -> unverified, never ok
+            self.assertFalse(check_sync_copies([str(dst)])["ok"])
+
+    def test_delivery_unverified_without_row_map_delivery_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kwargs = full_static_kwargs(tmp)
+            kwargs["row_map"] = [{"operation_row": 149, "transit_row": 148}] * 19
+            result = verify_static(**kwargs)
+            self.assertFalse(result["ok"])
+            chk = [c for c in result["checks"] if c["name"] == "delivery_rows_added"][0]
+            self.assertFalse(chk["ok"])
+            self.assertIn("unverified", chk["detail"])
+
+    def test_transit_az_compared_against_expected_not_actual(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kwargs = full_static_kwargs(tmp)
+            kwargs["transit_values"][0]["Z"] = "WRONG-SUPPLY"
+            result = verify_static(**kwargs)
+            self.assertFalse(result["ok"])
+            self.assertFalse([c for c in result["checks"] if c["name"] == "transit_values_match_operation"][0]["ok"])
+            kwargs2 = full_static_kwargs(tmp)
+            kwargs2["transit_values"][0]["A"] = date(2026, 12, 25)
+            result2 = verify_static(**kwargs2)
+            self.assertFalse(result2["ok"])
+
+    def test_operation_complete_requires_hk_ok_and_computed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kwargs = full_static_kwargs(tmp)
+            kwargs["operation_values"][0]["h"] = "NO"
+            result = verify_static(**kwargs)
+            self.assertFalse(result["ok"])
+            self.assertFalse([c for c in result["checks"] if c["name"] == "operation_rows_complete"][0]["ok"])
+            kwargs2 = full_static_kwargs(tmp)
+            kwargs2["operation_values"][1]["v"] = ""
+            result2 = verify_static(**kwargs2)
+            self.assertFalse(result2["ok"])
+
+    def test_old_v_formula_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kwargs = full_static_kwargs(tmp)
+            kwargs["old_v_formulas"] = ["typed-value"]
+            result = verify_static(**kwargs)
+            self.assertFalse(result["ok"])
+            self.assertFalse([c for c in result["checks"] if c["name"] == "operation_v_formulas_intact"][0]["ok"])
+
+    def test_save_verification_detects_unchanged_disk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "wb.xlsx"
+            f.write_bytes(b"before")
+            before = file_snapshot(str(f))
+            with self.assertRaises(RuntimeError):
+                verify_saved_on_disk(str(f), before)
+            f.write_bytes(b"after-changed")
+            after = verify_saved_on_disk(str(f), before)
+            self.assertEqual(after["sha256"], sha256_file(str(f)))
 
 
 @unittest.skipUnless(excel_usable(), "Excel COM unavailable off-Windows: verify_after_write COM path skipped on Linux/cloud")

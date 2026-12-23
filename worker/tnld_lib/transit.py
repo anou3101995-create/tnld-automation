@@ -64,7 +64,9 @@ from .excel import (
     backup_file,
     ensure_automatic_calculation,
     excel_app,
+    file_snapshot,
     open_saved_workbook,
+    save_workbook_verified,
 )
 
 __all__ = [
@@ -82,6 +84,7 @@ __all__ = [
     "parse_date_value",
     "transit_rows_from_computed",
     "plan_transit_groups",
+    "is_v_nested_if_shape",
     "append_operation_and_transit",
 ]
 
@@ -246,6 +249,16 @@ def parse_date_value(value) -> date:
         except ValueError:
             continue
     raise ValueError(f"unrecognised date value: {value!r} (expected YYYY-MM-DD)")
+
+
+def is_v_nested_if_shape(formula) -> bool:
+    """True when *formula* has the template column-V nested-IF shape:
+    starts with ``=`` and contains at least two ``IF(`` (nested IF).
+    Pure helper shared by the writer (seed check) and verify.py."""
+    if not isinstance(formula, str):
+        return False
+    text = formula.strip().upper()
+    return text.startswith("=") and text.count("IF(") >= 2
 
 
 def _computed_value(computed_row, col_index1: int):
@@ -433,12 +446,22 @@ def plan_transit_groups(rows, start_row: int, supply_map=None) -> dict:
 # Excel COM writer (Windows only)
 # ---------------------------------------------------------------------------
 
+# xlPasteFormats (-4122) copies styles ONLY -- formulas in E,M,P..X/V would
+# stay blank.  xlPasteFormulasAndNumberFormats (-4123) copies formulas +
+# number formats; for blank target rows we copy the WHOLE template row
+# (values/formulas + formats) and then overwrite only the input columns.
 _XL_PASTE_FORMATS = -4122
-_XL_CONTINUOUS = 1
-_XL_THIN = 1
-_XL_MEDIUM = -4138
+_XL_PASTE_FORMULAS_AND_NUMBER_FORMATS = -4123
+_XL_PASTE_ALL = -4104
+_XL_CONTINUOUS = 1  # xlContinuous: the ONLY valid LineStyle for a solid border
+_XL_WEIGHT_MEDIUM = -4138  # xlMedium goes on Weight, NOT LineStyle
+_XL_WEIGHT_THIN = 2  # xlThin weight
 _EDGE_LEFT, _EDGE_TOP, _EDGE_BOTTOM, _EDGE_RIGHT = 7, 8, 9, 10
 _INSIDE_VERTICAL, _INSIDE_HORIZONTAL = 11, 12
+
+# Back-compat aliases (older private names).
+_XL_THIN = _XL_WEIGHT_THIN
+_XL_MEDIUM = _XL_WEIGHT_MEDIUM
 
 
 def _find_sheet(workbook, wanted: str):
@@ -492,13 +515,12 @@ def _operation_first_new_row(ws) -> int:
 
 
 def _set_border(range_obj, edge_index: int, style: str) -> None:
+    """Set a solid border: LineStyle=xlContinuous(1) ALWAYS; Weight carries
+    the thickness (xlMedium=-4138 / xlThin=2).  Setting LineStyle=-4138
+    raises 'Unable to set the LineStyle property of the Border class'."""
     border = range_obj.Borders(edge_index)
-    border.LineStyle = _XL_MEDIUM if style == "medium" else _XL_THIN
-    border.Weight = 3 if style == "medium" else 2  # xlMedium / xlThin weight
-    if style == "medium":
-        border.LineStyle = _XL_MEDIUM
-    else:
-        border.LineStyle = _XL_THIN
+    border.LineStyle = _XL_CONTINUOUS
+    border.Weight = _XL_WEIGHT_MEDIUM if style == "medium" else _XL_WEIGHT_THIN
 
 
 def _apply_borders(ws, plan: dict) -> None:
@@ -516,6 +538,35 @@ def _apply_borders(ws, plan: dict) -> None:
         for sep in block["separators"]:
             row_range = ws.Range(ws.Cells(sep["after_row"], 1), ws.Cells(sep["after_row"], 26))
             _set_border(row_range, _EDGE_BOTTOM, "thin")
+
+
+def _cell_formula(ws, row: int, col: int):
+    try:
+        return ws.Cells(row, col).Formula
+    except Exception:
+        return None
+
+
+def _is_nested_if_formula(formula) -> bool:
+    return is_v_nested_if_shape(formula)
+
+
+def _seed_blank_row_formulas(ws, template_row: int, target_row: int) -> None:
+    """Seed a blank Operation row from *template_row* (formulas + formats).
+
+    Uses xlPasteFormulasAndNumberFormats (-4123) -- NOT xlPasteFormats
+    (-4122), which would leave computed columns E,M,P..X/V blank.  Fails
+    loudly (RuntimeError) if column V has no nested-IF formula afterwards.
+    """
+    ws.Rows(template_row).Copy()
+    ws.Rows(target_row).PasteSpecial(_XL_PASTE_FORMULAS_AND_NUMBER_FORMATS)
+    v_formula = _cell_formula(ws, target_row, 22)  # V
+    if not _is_nested_if_formula(v_formula):
+        raise RuntimeError(
+            f"Operation row {target_row}: column V formula missing/not nested-IF "
+            f"after seeding from template row {template_row} (got {v_formula!r}); "
+            "refusing to write rows without their computed formulas"
+        )
 
 
 def _apply_merges(ws, plan: dict) -> None:
@@ -578,9 +629,11 @@ def append_operation_and_transit(transit_path: str, period: str, rows: list[dict
 
     workbook = None
     opened_by_us = False
+    before_snapshot = None
     try:
         with excel_app(visible=False) as app:
             ensure_automatic_calculation(app)
+            before_snapshot = file_snapshot(transit_path)
             workbook, opened_by_us = open_saved_workbook(app, transit_path, read_only=False)
             ensure_automatic_calculation(app)
             ws_op = _find_sheet(workbook, operation_sheet)
@@ -595,12 +648,18 @@ def append_operation_and_transit(transit_path: str, period: str, rows: list[dict
                 # the template row (formulas + style) before overwriting inputs.
                 if template_op_row and _cell_value(ws_op, r, 5) in (None, "") \
                         and _cell_value(ws_op, r, 1) in (None, ""):
-                    ws_op.Rows(template_op_row).Copy()
-                    ws_op.Rows(r).PasteSpecial(_XL_PASTE_FORMATS)
+                    _seed_blank_row_formulas(ws_op, template_op_row, r)
                 for col_letter, value in planned["cells"].items():
                     col = ord(col_letter) - ord("A") + 1
                     ws_op.Cells(r, col).Value2 = value
                 ws_op.Cells(r, 2).Interior.Color = planned["fill_excel"]
+                # Fail loudly if V lost its nested-IF formula (prepared or seeded).
+                v_now = _cell_formula(ws_op, r, 22)
+                if not _is_nested_if_formula(v_now):
+                    raise RuntimeError(
+                        f"Operation row {r}: column V nested-IF formula missing "
+                        f"(got {v_now!r}); aborting write"
+                    )
             op_last = op_first + len(rows) - 1
 
             ensure_automatic_calculation(app)
@@ -627,7 +686,7 @@ def append_operation_and_transit(transit_path: str, period: str, rows: list[dict
                 r = tr_first + entry["index"]
                 if template_tr_row:
                     ws_tr.Rows(template_tr_row).Copy()
-                    ws_tr.Rows(r).PasteSpecial(_XL_PASTE_FORMATS)
+                    ws_tr.Rows(r).PasteSpecial(_XL_PASTE_FORMULAS_AND_NUMBER_FORMATS)
                 ws_tr.Cells(r, 1).Value2 = entry["cells"]["A"]  # date value
                 for col in range(2, 26):  # B..Y <- Operation A..X
                     ws_tr.Cells(r, col).Value2 = entry["values_b_y"][col - 2]
@@ -636,7 +695,9 @@ def append_operation_and_transit(transit_path: str, period: str, rows: list[dict
             _apply_merges(ws_tr, plan)
             _apply_borders(ws_tr, plan)
 
-            workbook.Save()
+            # Save must really reach disk: a ReadOnly/already-open second
+            # copy makes Save() silently no-op.  Verify sha256 changed.
+            after_snapshot = save_workbook_verified(workbook, transit_path, before_snapshot)
             tr_last = tr_first + len(rows) - 1
             result.update(
                 {
@@ -654,6 +715,7 @@ def append_operation_and_transit(transit_path: str, period: str, rows: list[dict
                         for i in range(len(rows))
                     ],
                     "values": computed_values,
+                    "saved_sha256": after_snapshot["sha256"],
                 }
             )
     except ExcelUnavailableError as exc:

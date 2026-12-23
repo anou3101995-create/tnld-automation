@@ -5,7 +5,14 @@ hidden Excel instance and runs every check.  A check that cannot run is
 reported ``ok=False`` with detail ``"unverified"`` -- ``ok`` is True only
 when every check truly passed.  Pure helpers (:func:`aggregate_checks`,
 :func:`values_equal`, :func:`check_transit_layout_static`,
-:func:`check_sync_copies`) are Excel-free so they are unit-tested on Linux.
+:func:`check_sync_copies`, :func:`check_borders_static`) are Excel-free so
+they are unit-tested on Linux.
+
+Border reality (real Excel): a medium border reads ``LineStyle=1``
+(xlContinuous) with ``Weight=-4138`` (xlMedium); thin reads
+``LineStyle=1, Weight=2``.  ``LineStyle`` is NEVER -4138.  Verification
+therefore checks ``Weight`` (and LineStyle==1), including the thin inner
+grid B..Y and the Z-run separators; anything unchecked stays unverified.
 
 Check names (stable contract):
 
@@ -22,6 +29,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import sys
 from datetime import date, datetime
 
@@ -30,6 +38,7 @@ from .transit import (
     OPERATION_SHEET,
     ROW_HEIGHT_PT,
     TRANSIT_SHEET,
+    is_v_nested_if_shape,
     plan_transit_groups,
     transit_rows_from_computed,
 )
@@ -43,7 +52,11 @@ __all__ = [
     "check_transit_layout_static",
     "check_sync_copies",
     "check_old_rows_unchanged_static",
+    "check_borders_static",
+    "check_old_transit_unchanged_static",
     "is_v_formula_intact",
+    "is_v_nested_if_shape",
+    "normalize_sync_copies",
 ]
 
 CHECK_NAMES = (
@@ -59,8 +72,11 @@ CHECK_NAMES = (
 )
 
 _XL_CALCULATION_AUTOMATIC = -4105
-_XL_MEDIUM = -4138
-_XL_THIN = 1
+_XL_CONTINUOUS = 1  # xlContinuous LineStyle for every solid border
+_XL_WEIGHT_MEDIUM = -4138  # xlMedium Weight
+_XL_WEIGHT_THIN = 2  # xlThin Weight
+_XL_MEDIUM = _XL_WEIGHT_MEDIUM  # back-compat alias
+_XL_THIN = _XL_WEIGHT_THIN
 _EDGE_LEFT, _EDGE_TOP, _EDGE_BOTTOM, _EDGE_RIGHT = 7, 8, 9, 10
 _INSIDE_VERTICAL, _INSIDE_HORIZONTAL = 11, 12
 
@@ -107,27 +123,73 @@ def values_equal(a, b) -> bool:
 # ---------------------------------------------------------------------------
 
 def is_v_formula_intact(formula) -> bool:
-    """True when a column-V cell still holds a formula (starts with ``=``).
+    """True when a column-V cell still holds a nested-IF formula.
 
-    The exact nested-IF text belongs to the workbook template; the static
-    rule enforced here is that V was never overwritten with a typed value.
+    Shape rule (review fix): must start with ``=`` and contain a nested IF
+    (at least two ``IF(`` -- the template V formula is a nested IF).  A
+    typed value, a plain ``=A1`` or a single-IF formula is NOT intact.
     """
-    return isinstance(formula, str) and formula.strip().startswith("=")
+    return is_v_nested_if_shape(formula)
+
+
+def normalize_sync_copies(sync_copies, transit_path=None, delivery_path=None) -> list:
+    """Normalize sync copies to ``[(src, dst), ...]`` pairs.
+
+    Contract form is ``list[str]`` of destination copy paths: each dst is
+    paired with its source workbook of the same kind (matched by stem:
+    a dst containing "transit"/"delivery" or sharing the source stem).
+    Also accepts explicit ``(src, dst)`` pairs / ``{"src","dst"}`` dicts.
+    A bare path that cannot be paired is kept with ``src=None`` so the
+    check fails as unverified instead of being silently skipped.
+    """
+    if not sync_copies:
+        return []
+    sources = [p for p in (transit_path, delivery_path) if p]
+    pairs = []
+    for item in sync_copies:
+        if isinstance(item, dict):
+            pairs.append((item.get("src"), item.get("dst") or item.get("path")))
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            pairs.append((item[0], item[1]))
+        else:
+            dst = str(item)
+            src = None
+            dst_stem = os.path.splitext(os.path.basename(dst))[0].lower()
+            for cand in sources:
+                cand_stem = os.path.splitext(os.path.basename(str(cand)))[0].lower()
+                if cand_stem and cand_stem in dst_stem:
+                    src = cand
+                    break
+                if "transit" in dst_stem and "transit" in cand_stem:
+                    src = cand
+                    break
+                if "delivery" in dst_stem and "delivery" in cand_stem:
+                    src = cand
+                    break
+            if src is None and len(sources) == 1:
+                src = sources[0]
+            pairs.append((src, dst))
+    return pairs
 
 
 def check_sync_copies(sync_copies) -> dict:
-    """Compare sha256 of ``[src, dst]`` pairs (pure file check).
+    """Compare sha256 of sync-copy pairs (pure file check).
 
-    Accepts a list of ``(src, dst)`` pairs or ``{"src","dst"}`` dicts.
+    Accepts the contract ``list[str]`` of copy paths (paired via
+    :func:`normalize_sync_copies` when sources are given through
+    ``verify_static``/``verify_after_write``), explicit ``(src, dst)``
+    pairs, or ``{"src","dst"}`` dicts.  Unpaired/empty input is unverified.
     """
-    if not sync_copies:
+    pairs = normalize_sync_copies(sync_copies) if sync_copies else []
+    # normalize without sources keeps explicit pairs intact; bare paths
+    # stay unpaired (src None) and fail below as unverified.
+    if not pairs:
         return _check("sync_copies_sha256", False, "unverified: no sync copies given")
     problems = []
-    for item in sync_copies:
-        if isinstance(item, dict):
-            src, dst = item.get("src"), item.get("dst")
-        else:
-            src, dst = item[0], item[1]
+    for src, dst in pairs:
+        if not src:
+            problems.append(f"unverified: sync copy {dst!r} has no source workbook to compare")
+            continue
         if not src or not dst or not os.path.isfile(str(src)) or not os.path.isfile(str(dst)):
             problems.append(f"missing copy pair: {src!r} -> {dst!r}")
             continue
@@ -135,7 +197,7 @@ def check_sync_copies(sync_copies) -> dict:
             problems.append(f"sha256 mismatch: {src} != {dst}")
     if problems:
         return _check("sync_copies_sha256", False, "; ".join(problems))
-    return _check("sync_copies_sha256", True, f"{len(sync_copies)} copy pair(s) sha256 match")
+    return _check("sync_copies_sha256", True, f"{len(pairs)} copy pair(s) sha256 match")
 
 
 def check_old_rows_unchanged_static(before_values, after_values) -> dict:
@@ -155,6 +217,113 @@ def check_old_rows_unchanged_static(before_values, after_values) -> dict:
                     f"old row {i} col {key} changed: {before_row.get(key)!r} -> {after_row.get(key)!r}",
                 )
     return _check("old_rows_unchanged", True, f"{len(before_values)} old row(s) unchanged")
+
+
+def _border_tuple(value):
+    """Normalize a border reading to ``(line_style, weight)`` or ``None``.
+
+    Accepts ``(LineStyle, Weight)`` tuples, ``{"line_style","weight"}``
+    dicts, or a bare weight int (legacy snapshots: LineStyle assumed 1).
+    """
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        ls = value.get("line_style", value.get("LineStyle", _XL_CONTINUOUS))
+        wt = value.get("weight", value.get("Weight"))
+        return (ls, wt)
+    if isinstance(value, (list, tuple)) and len(value) >= 2:
+        return (value[0], value[1])
+    return (_XL_CONTINUOUS, value)
+
+
+def _border_matches(value, style: str) -> bool:
+    parsed = _border_tuple(value)
+    if parsed is None:
+        return False
+    line_style, weight = parsed
+    if line_style is not None and int(line_style) != _XL_CONTINUOUS:
+        return False
+    if weight is None:
+        return False
+    expected = _XL_WEIGHT_MEDIUM if style == "medium" else _XL_WEIGHT_THIN
+    return int(weight) == expected
+
+
+def check_borders_static(border_readings, plan) -> dict:
+    """Validate border readings against a transit plan (pure).
+
+    *border_readings*: ``{(first_row,last_row,kind): (LineStyle, Weight)}``
+    with kind in ``top/bottom/left/right`` (medium box), ``inside_vertical``/
+    ``inside_horizontal`` (thin grid B..Y) and ``sep:<after_row>`` (thin
+    Z-run separators), OR a dict keyed by those kind strings per block via
+    ``{(first,last): {kind: reading}}``.  Returns a ``transit_layout``-style
+    check dict named ``transit_borders``; missing readings => unverified.
+    """
+    if plan is None or border_readings is None:
+        return _check("transit_borders", False, "unverified: no border readings/plan")
+    problems = []
+    def get(first, last, kind):
+        if (first, last, kind) in border_readings:
+            return border_readings[(first, last, kind)]
+        block_map = border_readings.get((first, last))
+        if isinstance(block_map, dict) and kind in block_map:
+            return block_map[kind]
+        return border_readings.get(kind)
+    for block in plan["borders"]:
+        first, last = block["first_row"], block["last_row"]
+        for kind in ("top", "bottom", "left", "right"):
+            reading = get(first, last, kind)
+            if reading is None:
+                problems.append(f"unverified: border {kind} {first}:{last} not read")
+            elif not _border_matches(reading, "medium"):
+                problems.append(f"border {kind} {first}:{last} expected medium (LS=1,W=-4138) got {reading!r}")
+        if last > first:
+            for kind in ("inside_vertical", "inside_horizontal"):
+                reading = get(first, last, kind)
+                if reading is None:
+                    problems.append(f"unverified: thin grid {kind} {first}:{last} not read")
+                elif not _border_matches(reading, "thin"):
+                    problems.append(f"thin grid {kind} {first}:{last} expected thin (LS=1,W=2) got {reading!r}")
+        for sep in block["separators"]:
+            reading = get(first, last, f"sep:{sep['after_row']}")
+            if reading is None:
+                reading = border_readings.get(f"sep:{sep['after_row']}")
+            if reading is None:
+                problems.append(f"unverified: separator after row {sep['after_row']} not read")
+            elif not _border_matches(reading, "thin"):
+                problems.append(f"separator after row {sep['after_row']} expected thin got {reading!r}")
+    if problems:
+        return _check("transit_borders", False, "; ".join(problems))
+    return _check("transit_borders", True, "medium box + thin grid + separators as planned")
+
+
+def check_old_transit_unchanged_static(before, after) -> dict:
+    """Compare old Transit rows/merges/borders snapshots (before vs after).
+
+    Each snapshot: ``{"values": [...], "merges": [(first,last,col)],
+    "borders": {(first,last,kind): reading}}`` (borders optional; when
+    present on both sides they must match exactly by Weight/LineStyle).
+    """
+    if before is None or after is None:
+        return _check("old_rows_unchanged", False, "unverified: no old Transit snapshot")
+    values_check = check_old_rows_unchanged_static(before.get("values"), after.get("values"))
+    if not values_check["ok"]:
+        return values_check
+    b_merges = {(int(a), int(b), str(c).upper()) for a, b, c in (before.get("merges") or [])}
+    a_merges = {(int(a), int(b), str(c).upper()) for a, b, c in (after.get("merges") or [])}
+    if b_merges != a_merges:
+        return _check("old_rows_unchanged", False,
+                      f"old Transit merges changed: added={sorted(a_merges-b_merges)} removed={sorted(b_merges-a_merges)}")
+    b_borders, a_borders = before.get("borders"), after.get("borders")
+    if b_borders is not None or a_borders is not None:
+        if b_borders is None or a_borders is None:
+            return _check("old_rows_unchanged", False, "unverified: old Transit borders snapshot incomplete")
+        if set(b_borders) != set(a_borders):
+            return _check("old_rows_unchanged", False, "old Transit border keys changed")
+        for key in b_borders:
+            if _border_tuple(b_borders[key]) != _border_tuple(a_borders[key]):
+                return _check("old_rows_unchanged", False, f"old Transit border {key} changed")
+    return _check("old_rows_unchanged", True, "old Transit rows/merges/borders unchanged")
 
 
 def check_transit_layout_static(merged_ranges, row_heights, plan) -> dict:
@@ -191,16 +360,65 @@ def check_transit_layout_static(merged_ranges, row_heights, plan) -> dict:
     )
 
 
+_OPERATION_INPUT_KEYS = ("a", "b", "c", "d", "f", "g", "h", "i", "j", "k", "l", "n", "o")
+_OPERATION_COMPUTED_KEYS = ("e", "m", "p", "q", "r", "s", "t", "u", "v", "w", "x")
+
+
+def _expected_transit_date_supply(expected_transit_rows, i: int):
+    """(date, supply) expected for transit row *i*, or (None, None)."""
+    if not expected_transit_rows or i >= len(expected_transit_rows):
+        return None, None
+    entry = expected_transit_rows[i]
+    if isinstance(entry, dict):
+        cells = entry.get("cells") or {}
+        exp_date = entry.get("date", cells.get("A"))
+        exp_supply = entry.get("supply", cells.get("Z"))
+        return exp_date, exp_supply
+    return None, None
+
+
+def _dates_equal(a, b) -> bool:
+    if a is None or b is None:
+        return a is None and b is None
+    def _to_date(v):
+        if isinstance(v, datetime):
+            return v.date()
+        if isinstance(v, date):
+            return v
+        text = str(v).strip()
+        for fmt in ("%Y-%m-%d", "%d.%m.%Y"):
+            try:
+                return datetime.strptime(text, fmt).date()
+            except ValueError:
+                continue
+        return text
+    return _to_date(a) == _to_date(b)
+
+
 def verify_static(expected_rows: int = 0, row_map=None, operation_values=None,
                   transit_values=None, v_formulas=None, calculation=None,
                   old_before=None, old_after=None, pttlao_before=None,
                   pttlao_after=None, layout=None, sync_copies=None,
-                  delivery_rows_added=None) -> dict:
+                  delivery_rows_added=None, expected_transit_rows=None,
+                  old_transit_before=None, old_transit_after=None,
+                  old_v_formulas=None, border_readings=None,
+                  transit_path=None, delivery_path=None,
+                  expected_operation_inputs=None) -> dict:
     """Run every check that can be decided from in-memory snapshots.
 
     Anything not supplied is reported ``unverified`` (never a fake pass).
     Used by the Linux tests and as the aggregation core of
     :func:`verify_after_write`.
+
+    Review fixes honoured here: ``operation_rows_complete`` checks ALL
+    written inputs (incl. H..K="OK") and non-empty computed columns;
+    ``operation_v_formulas_intact`` requires the nested-IF shape on new
+    AND old rows; ``transit_values_match_operation`` compares Transit
+    A (date) and Z (supply) against *expected_transit_rows* (never derived
+    from the actual A/Z); ``old_rows_unchanged`` also covers old Transit
+    rows/merges/borders when snapshots are given; ``sync_copies`` accepts
+    the contract ``list[str]``; ``delivery_rows_added`` only passes when
+    *row_map* actually carries delivery rows (else unverified).
     """
     checks: list[dict] = []
     errors: list[str] = []
@@ -210,33 +428,69 @@ def verify_static(expected_rows: int = 0, row_map=None, operation_values=None,
         if not check["ok"]:
             errors.append(f"{check['name']}: {check['detail'] or 'failed'}")
 
-    # delivery_rows_added
-    if delivery_rows_added is None:
-        add(_check("delivery_rows_added", False, "unverified"))
+    # delivery_rows_added: pass ONLY when row_map carries delivery rows.
+    row_map = row_map or []
+    has_delivery_map = bool(row_map) and all(
+        isinstance(m, dict) and m.get("delivery_row") not in (None, "")
+        for m in row_map
+    )
+    if delivery_rows_added is None or not has_delivery_map:
+        add(_check("delivery_rows_added", False,
+                   "unverified: row_map carries no delivery_row entries"))
     else:
         add(_check(
             "delivery_rows_added", bool(delivery_rows_added),
             "delivery rows present" if delivery_rows_added else "no delivery rows added",
         ))
 
-    # operation_rows_complete
+    # operation_rows_complete: all inputs incl H..K=OK + computed non-empty.
     if operation_values is None:
         add(_check("operation_rows_complete", False, "unverified"))
     else:
-        complete = len(operation_values) >= int(expected_rows or 0) and all(
-            all(v.get(k) not in (None, "") for k in ("a", "b", "c", "d"))
-            for v in operation_values
-        )
-        add(_check("operation_rows_complete", complete,
-                   f"{len(operation_values)} operation row(s)" if complete else "incomplete operation rows"))
+        problems = []
+        if len(operation_values) < int(expected_rows or 0):
+            problems.append(f"only {len(operation_values)} operation rows, expected {expected_rows}")
+        for i, v in enumerate(operation_values):
+            def _get(k, _v=v):
+                return _v.get(k, _v.get(k.upper()))
+            for key in _OPERATION_INPUT_KEYS:
+                if _get(key) in (None, ""):
+                    problems.append(f"row {i}: input {key.upper()} empty")
+                    break
+            for key in ("h", "i", "j", "k"):
+                if str(_get(key) or "").strip() != "OK":
+                    problems.append(f"row {i}: {key.upper()} != OK (got {_get(key)!r})")
+                    break
+            for key in _OPERATION_COMPUTED_KEYS:
+                if _get(key) in (None, ""):
+                    problems.append(f"row {i}: computed {key.upper()} empty")
+                    break
+            if expected_operation_inputs and i < len(expected_operation_inputs):
+                exp = expected_operation_inputs[i]
+                exp_cells = exp.get("cells", exp) if isinstance(exp, dict) else {}
+                for col, exp_val in exp_cells.items():
+                    if not values_equal(v.get(col.lower()), exp_val):
+                        problems.append(f"row {i}: input {col.upper()} {v.get(col.lower())!r} != expected {exp_val!r}")
+                        break
+        add(_check("operation_rows_complete", not problems,
+                   f"{len(operation_values)} operation row(s) complete" if not problems
+                   else "; ".join(problems[:5])))
 
-    # operation_v_formulas_intact
+    # operation_v_formulas_intact: nested-IF shape on new AND old rows.
     if not v_formulas:
         add(_check("operation_v_formulas_intact", False, "unverified"))
+    elif not all(is_v_nested_if_shape(f) for f in v_formulas):
+        add(_check("operation_v_formulas_intact", False,
+                   "a new-row V cell is not a nested-IF formula"))
+    elif old_v_formulas is not None and not all(is_v_nested_if_shape(f) for f in old_v_formulas):
+        add(_check("operation_v_formulas_intact", False,
+                   "an old-row V cell is not a nested-IF formula"))
+    elif old_v_formulas is None:
+        add(_check("operation_v_formulas_intact", False,
+                   "unverified: old-row V formulas not checked"))
     else:
-        intact = all(is_v_formula_intact(f) for f in v_formulas)
-        add(_check("operation_v_formulas_intact", intact,
-                   "all V cells hold formulas" if intact else "a V cell is not a formula"))
+        add(_check("operation_v_formulas_intact", True,
+                   "new+old V cells hold nested-IF formulas"))
 
     # calculation_automatic
     if calculation is None:
@@ -246,7 +500,7 @@ def verify_static(expected_rows: int = 0, row_map=None, operation_values=None,
         add(_check("calculation_automatic", ok,
                    f"Calculation={calculation}" if ok else f"Calculation={calculation} != -4105"))
 
-    # transit_values_match_operation
+    # transit_values_match_operation: B..Y vs Operation + A/Z vs EXPECTED.
     if operation_values is None or transit_values is None:
         add(_check("transit_values_match_operation", False, "unverified"))
     else:
@@ -263,18 +517,52 @@ def verify_static(expected_rows: int = 0, row_map=None, operation_values=None,
                             f"row {i}: Operation {letter.upper()} != Transit {transit_col}"
                         )
                         break
-        add(_check("transit_values_match_operation", not problems, "; ".join(problems) or "values match"))
+                exp_date, exp_supply = _expected_transit_date_supply(expected_transit_rows, i)
+                if exp_date is None and exp_supply is None:
+                    problems.append(f"row {i}: unverified: no expected A/Z for this row")
+                else:
+                    if exp_date is not None and not _dates_equal(tr_row.get("A"), exp_date):
+                        problems.append(f"row {i}: Transit A {tr_row.get('A')!r} != expected date {exp_date!r}")
+                    if exp_supply is not None and not values_equal(tr_row.get("Z"), exp_supply):
+                        problems.append(f"row {i}: Transit Z {tr_row.get('Z')!r} != expected supply {exp_supply!r}")
+        add(_check("transit_values_match_operation", not problems,
+                   "; ".join(problems[:5]) if problems else "values + A/Z match expected"))
 
-    # transit_layout
+    # transit_layout: merges/heights PLUS border readings (Weight-based).
     if layout is None:
         add(_check("transit_layout", False, "unverified"))
     else:
-        add(check_transit_layout_static(
+        layout_check = check_transit_layout_static(
             layout.get("merged_ranges", []), layout.get("row_heights", {}), layout.get("plan")
-        ))
+        )
+        plan_obj = layout.get("plan")
+        readings = border_readings if border_readings is not None else layout.get("border_readings")
+        if layout_check["ok"]:
+            if readings is None:
+                layout_check = _check("transit_layout", False,
+                                      "unverified: border readings not supplied")
+            else:
+                borders_check = check_borders_static(readings, plan_obj)
+                if not borders_check["ok"]:
+                    layout_check = _check("transit_layout", False, borders_check["detail"])
+                else:
+                    layout_check = _check("transit_layout", True,
+                                          layout_check["detail"] + "; borders verified")
+        add(layout_check)
 
-    # old_rows_unchanged
-    add(check_old_rows_unchanged_static(old_before, old_after))
+    # old_rows_unchanged: Operation old rows (+ Transit old rows/merges/borders).
+    op_old_check = check_old_rows_unchanged_static(old_before, old_after)
+    if old_transit_before is not None or old_transit_after is not None:
+        tr_old_check = check_old_transit_unchanged_static(old_transit_before, old_transit_after)
+        if not op_old_check["ok"]:
+            add(op_old_check)
+        elif not tr_old_check["ok"]:
+            add(_check("old_rows_unchanged", False, tr_old_check["detail"]))
+        else:
+            add(_check("old_rows_unchanged", True,
+                       "old Operation + Transit rows/merges/borders unchanged"))
+    else:
+        add(op_old_check)
 
     # pttlao_untouched
     if pttlao_before is None or pttlao_after is None:
@@ -288,8 +576,12 @@ def verify_static(expected_rows: int = 0, row_map=None, operation_values=None,
         add(_check("pttlao_untouched", bool(same),
                    "PTT-LAO sheet unchanged" if same else "PTT-LAO sheet changed"))
 
-    # sync_copies_sha256
-    add(check_sync_copies(sync_copies))
+    # sync_copies_sha256 (contract list[str] supported via normalize)
+    if sync_copies:
+        pairs = normalize_sync_copies(sync_copies, transit_path, delivery_path)
+        add(check_sync_copies(pairs))
+    else:
+        add(check_sync_copies(sync_copies))
 
     return {"ok": aggregate_checks(checks), "checks": checks, "errors": errors}
 
@@ -362,11 +654,20 @@ def _merged_ranges(ws) -> list[tuple[int, int, str]]:
     return out
 
 
-def _border_style(range_obj, edge: int):
+def _border_reading(range_obj, edge: int):
+    """Read (LineStyle, Weight) for one border edge; None when unreadable.
+    Real medium: LineStyle=1, Weight=-4138. Thin: LineStyle=1, Weight=2."""
     try:
-        return int(range_obj.Borders(edge).LineStyle)
+        border = range_obj.Borders(edge)
+        return (int(border.LineStyle), int(border.Weight))
     except Exception:
         return None
+
+
+# Back-compat alias name used by older code paths.
+def _border_style(range_obj, edge: int):
+    reading = _border_reading(range_obj, edge)
+    return None if reading is None else reading[0]
 
 
 def _layout_from_workbook(ws_tr, row_map, rows_hint=None) -> dict:
@@ -392,21 +693,51 @@ def _layout_from_workbook(ws_tr, row_map, rows_hint=None) -> dict:
     return {"merged_ranges": merges, "row_heights": heights, "plan": plan}
 
 
-def _borders_ok(ws_tr, plan) -> bool:
+def _read_border_readings(ws_tr, plan) -> dict:
+    """Read (LineStyle, Weight) for medium box, thin grid and separators."""
+    readings: dict = {}
     if plan is None:
-        return False
+        return readings
     for block in plan["borders"]:
         first, last = block["first_row"], block["last_row"]
         box = ws_tr.Range(ws_tr.Cells(first, 1), ws_tr.Cells(last, 26))
-        if _border_style(box, _EDGE_TOP) != _XL_MEDIUM:
-            return False
-        if _border_style(box, _EDGE_BOTTOM) != _XL_MEDIUM:
-            return False
-        if _border_style(box, _EDGE_LEFT) != _XL_MEDIUM:
-            return False
-        if _border_style(box, _EDGE_RIGHT) != _XL_MEDIUM:
-            return False
-    return True
+        readings[(first, last, "top")] = _border_reading(box, _EDGE_TOP)
+        readings[(first, last, "bottom")] = _border_reading(box, _EDGE_BOTTOM)
+        readings[(first, last, "left")] = _border_reading(box, _EDGE_LEFT)
+        readings[(first, last, "right")] = _border_reading(box, _EDGE_RIGHT)
+        if last > first:
+            inner = ws_tr.Range(ws_tr.Cells(first, 2), ws_tr.Cells(last, 25))
+            readings[(first, last, "inside_vertical")] = _border_reading(inner, _INSIDE_VERTICAL)
+            readings[(first, last, "inside_horizontal")] = _border_reading(inner, _INSIDE_HORIZONTAL)
+        for sep in block["separators"]:
+            row_range = ws_tr.Range(ws_tr.Cells(sep["after_row"], 1), ws_tr.Cells(sep["after_row"], 26))
+            readings[(first, last, f"sep:{sep['after_row']}")] = _border_reading(row_range, _EDGE_BOTTOM)
+    return readings
+
+
+def _borders_ok(ws_tr, plan) -> bool:
+    """True only when every planned border reading matches by Weight."""
+    if plan is None:
+        return False
+    result = check_borders_static(_read_border_readings(ws_tr, plan), plan)
+    return bool(result["ok"])
+
+
+def _old_transit_snapshot(ws_tr, first_new_row: int) -> dict:
+    """Snapshot old Transit values+merges+borders (rows < first_new_row)."""
+    last_old = int(first_new_row) - 1
+    values = _snapshot(ws_tr, 1, last_old, 1, 26) if last_old >= 1 else []
+    merges = [m for m in _merged_ranges(ws_tr) if m[1] <= last_old]
+    borders: dict = {}
+    # Read the outer/top border of each old date block region row-by-row is
+    # expensive; record per-row bottom/left/right readings for old rows so
+    # any tampering with old borders is detected.
+    for r in range(1, last_old + 1):
+        rng = ws_tr.Range(ws_tr.Cells(r, 1), ws_tr.Cells(r, 26))
+        borders[(r, r, "bottom")] = _border_reading(rng, _EDGE_BOTTOM)
+        borders[(r, r, "left")] = _border_reading(rng, _EDGE_LEFT)
+        borders[(r, r, "right")] = _border_reading(rng, _EDGE_RIGHT)
+    return {"values": values, "merges": merges, "borders": borders}
 
 
 def verify_after_write(delivery_path: str, transit_path: str, period: str,
@@ -459,11 +790,25 @@ def verify_after_write(delivery_path: str, transit_path: str, period: str,
     operation_values = None
     transit_values = None
     v_formulas = None
+    old_v_formulas = None
     calculation = None
     old_before = old_after = None
+    old_transit_before = old_transit_after = None
     pttlao_before = pttlao_after = None
     layout = None
-    borders_pass = None
+    border_readings = None
+    expected_transit = expected_transit_rows
+    # Accept expected rows carried inside row_map entries as a fallback,
+    # but NEVER derive expected A/Z from the actual Transit sheet.
+    if expected_transit is None and row_map and all(
+        isinstance(m, dict) and ("expected_date" in m or "expected_supply" in m or "date" in m or "supply" in m)
+        for m in row_map
+    ):
+        expected_transit = [
+            {"date": m.get("expected_date", m.get("date")),
+             "supply": m.get("expected_supply", m.get("supply"))}
+            for m in row_map
+        ]
 
     try:
         with excel_app(visible=False) as app:
@@ -471,10 +816,14 @@ def verify_after_write(delivery_path: str, transit_path: str, period: str,
             if delivery_path and os.path.isfile(str(delivery_path)):
                 wb_d = app.Workbooks.Open(str(delivery_path), ReadOnly=True)
                 try:
-                    delivery_rows_added = bool(row_map) and all(
-                        "delivery_row" in m for m in row_map
+                    has_delivery_map = bool(row_map) and all(
+                        isinstance(m, dict) and m.get("delivery_row") not in (None, "")
+                        for m in row_map
                     )
-                    if row_map and all("delivery_row" in m for m in row_map):
+                    # Only pass when row_map actually carries delivery rows;
+                    # otherwise stay unverified (None).
+                    delivery_rows_added = None
+                    if has_delivery_map:
                         target_sheets = [
                             ws for ws in wb_d.Worksheets
                             if str(ws.Name).strip().upper().startswith("TNLD")
@@ -524,7 +873,8 @@ def verify_after_write(delivery_path: str, transit_path: str, period: str,
                         )
                     layout = _layout_from_workbook(ws_tr, row_map)
                     if layout["plan"] is not None:
-                        borders_pass = _borders_ok(ws_tr, layout["plan"])
+                        border_readings = _read_border_readings(ws_tr, layout["plan"])
+                        layout["border_readings"] = border_readings
                 # PTT-LAO / old rows within the same workbook: compare rows
                 # before the new block against the backup when provided.
                 ws_ptt = _find_sheet(wb_t, "PTT-LAO") or _find_sheet(wb_t, "PTTLAO")
@@ -534,6 +884,15 @@ def verify_after_write(delivery_path: str, transit_path: str, period: str,
                 if row_map and ws_op is not None:
                     first_new = min(int(m["operation_row"]) for m in row_map)
                     old_after = _snapshot(ws_op, 1, first_new - 1, 1, 24)
+                    old_v_formulas = []
+                    for r in range(1, first_new):
+                        try:
+                            old_v_formulas.append(ws_op.Cells(r, 22).Formula)
+                        except Exception:
+                            old_v_formulas.append(None)
+                if row_map and ws_tr is not None:
+                    first_new_tr = min(int(m["transit_row"]) for m in row_map)
+                    old_transit_after = _old_transit_snapshot(ws_tr, first_new_tr)
             finally:
                 wb_t.Close(SaveChanges=False)
 
@@ -543,9 +902,13 @@ def verify_after_write(delivery_path: str, transit_path: str, period: str,
                 wb_b = app.Workbooks.Open(str(backup_transit), ReadOnly=True)
                 try:
                     ws_bop = _find_sheet(wb_b, OPERATION_SHEET)
+                    ws_btr = _find_sheet(wb_b, TRANSIT_SHEET)
                     ws_bptt = _find_sheet(wb_b, "PTT-LAO") or _find_sheet(wb_b, "PTTLAO")
                     if ws_bop is not None and old_after is not None:
                         old_before = _snapshot(ws_bop, 1, len(old_after), 1, 24)
+                    if ws_btr is not None and old_transit_after is not None:
+                        n_old = len(old_transit_after.get("values") or [])
+                        old_transit_before = _old_transit_snapshot(ws_btr, n_old + 1)
                     if ws_bptt is not None and pttlao_after is not None:
                         pttlao_before = _snapshot(ws_bptt, 1, len(pttlao_after), 1, 26)
                 finally:
@@ -569,24 +932,16 @@ def verify_after_write(delivery_path: str, transit_path: str, period: str,
         layout=layout,
         sync_copies=sync_copies,
         delivery_rows_added=delivery_rows_added,
+        expected_transit_rows=expected_transit,
+        old_transit_before=old_transit_before,
+        old_transit_after=old_transit_after,
+        old_v_formulas=old_v_formulas,
+        border_readings=border_readings,
+        transit_path=transit_path,
+        delivery_path=delivery_path,
     )
     checks = static["checks"]
     errors.extend(static["errors"])
-
-    if borders_pass is False:
-        for c in checks:
-            if c["name"] == "transit_layout":
-                c["ok"] = False
-                c["detail"] = (c["detail"] + "; medium border box missing").strip("; ")
-                errors.append("transit_layout: medium border box missing")
-                break
-    elif borders_pass is None:
-        for c in checks:
-            if c["name"] == "transit_layout" and c["ok"]:
-                c["ok"] = False
-                c["detail"] = "unverified: borders not checked"
-                errors.append("transit_layout: unverified: borders not checked")
-                break
 
     # Stable order per contract.
     order = {name: i for i, name in enumerate(CHECK_NAMES)}

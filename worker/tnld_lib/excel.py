@@ -10,9 +10,18 @@ work on any platform.
 Safety rules implemented here:
 
 * Never overwrite the disk file behind a workbook that is open in a running
-  Excel instance with unsaved edits: ``open_saved_workbook`` reuses an
-  already-open workbook only when ``Saved`` is True, otherwise it raises
-  :class:`WorkbookLockedError`.
+  Excel instance with unsaved edits: ``open_saved_workbook`` FIRST probes the
+  already-running Excel instance (``GetObject(Class="Excel.Application")``)
+  because the ``DispatchEx`` instance used for writing cannot see a workbook
+  the user has open in their own Excel.  If the path is open there and
+  (``Saved`` is False or ``ReadOnly``) it raises
+  :class:`WorkbookLockedError`; only a saved, writable open workbook is
+  reused.  Otherwise it opens from disk via ``DispatchEx`` (a second
+  ReadOnly copy of an already-open file would make ``Save()`` silently
+  no-op -- that failure mode is explicitly guarded).
+* After saving, callers must verify the on-disk file actually changed:
+  ``verify_saved_on_disk`` compares sha256 (and mtime/size) against the
+  pre-save snapshot and raises if ``Save()`` silently did nothing.
 * The caller closes only workbooks it opened itself.  ``open_saved_workbook``
   returns ``(workbook, opened_by_us)`` so callers can honour that rule.
 * ``excel_app`` always quits Excel in ``finally`` and sets
@@ -41,6 +50,10 @@ __all__ = [
     "open_saved_workbook",
     "ensure_automatic_calculation",
     "close_workbook_if_opened",
+    "probe_running_excel_workbook",
+    "file_snapshot",
+    "verify_saved_on_disk",
+    "save_workbook_verified",
     "XL_CALCULATION_AUTOMATIC",
 ]
 
@@ -152,28 +165,89 @@ def is_open_in_excel(path: str) -> bool:
             return True
     except OSError:
         pass
+    return probe_running_excel_workbook(path) is not None
+
+
+def _norm_path(path) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def probe_running_excel_workbook(path: str):
+    """Return the workbook object for *path* in the RUNNING Excel instance.
+
+    Uses ``GetObject(Class="Excel.Application")`` (the user's Excel), NOT
+    the ``DispatchEx`` instance used for writing -- a ``DispatchEx`` app
+    cannot see workbooks open in another Excel process.  Returns ``None``
+    when no running Excel is reachable or the path is not open there.
+    Off-Windows always ``None``.
+    """
     if not sys.platform.startswith("win"):
-        return False
+        return None
     try:
         import win32com.client  # guarded: only on Windows at runtime
     except Exception:
-        return False
+        return None
     try:
-        app = win32com.client.GetObject(class_="Excel.Application")
+        running = win32com.client.GetObject(Class="Excel.Application")
     except Exception:
-        return False
-    target = os.path.normcase(os.path.abspath(str(path)))
+        return None
+    target = _norm_path(path)
     try:
-        for wb in app.Workbooks:
+        for wb in running.Workbooks:
             try:
                 full = wb.FullName
             except Exception:
                 continue
-            if full and os.path.normcase(os.path.abspath(str(full))) == target:
-                return True
+            if full and _norm_path(full) == target:
+                return wb
     except Exception:
-        return False
-    return False
+        return None
+    return None
+
+
+def file_snapshot(path: str) -> dict:
+    """Snapshot ``{path, sha256, mtime_ns, size}`` for save verification."""
+    p = Path(path)
+    st = p.stat()
+    return {
+        "path": str(p),
+        "sha256": sha256_file(str(p)),
+        "mtime_ns": st.st_mtime_ns,
+        "size": st.st_size,
+    }
+
+
+def verify_saved_on_disk(path: str, before: dict) -> dict:
+    """Verify *path* on disk changed vs the *before* :func:`file_snapshot`.
+
+    Raises ``RuntimeError`` when sha256 is unchanged (Save() silently did
+    nothing -- e.g. a ReadOnly second copy) -- unless mtime/size changed AND
+    sha256 changed; sha256 is authoritative.  Returns the after snapshot.
+    """
+    after = file_snapshot(path)
+    if before is not None and after["sha256"] == before.get("sha256"):
+        raise RuntimeError(
+            "workbook was not saved to disk (sha256 unchanged): "
+            f"{path} (before mtime_ns={before.get('mtime_ns')} size={before.get('size')}; "
+            f"after mtime_ns={after['mtime_ns']} size={after['size']}). "
+            "Save() may have silently no-oped on a ReadOnly/already-open copy."
+        )
+    return after
+
+
+def save_workbook_verified(workbook, path: str, before: dict | None = None) -> dict:
+    """``Save()`` then verify the on-disk sha256/mtime/size actually changed.
+
+    *before* is a :func:`file_snapshot` taken before editing; when omitted
+    it is taken from the current disk state at call time only if the
+    workbook is still unsaved -- callers should pass *before* explicitly.
+    Raises ``WorkbookLockedError``/``RuntimeError`` on failure; returns the
+    after-snapshot on success.
+    """
+    if before is None:
+        before = file_snapshot(path)
+    workbook.Save()
+    return verify_saved_on_disk(path, before)
 
 
 # ---------------------------------------------------------------------------
@@ -245,20 +319,49 @@ def open_saved_workbook(app, path: str, read_only: bool = False):
 
     Returns ``(workbook, opened_by_us)``:
 
-    * If *path* is already open in a running Excel instance (any instance
-      reachable through *app*'s ``Workbooks`` collection), that workbook is
-      reused **only** when ``Saved`` is True.  With unsaved edits this raises
-      :class:`WorkbookLockedError` -- the disk file is never overwritten
-      behind an open unsaved workbook.
-    * Otherwise the workbook is opened from disk.
+    * FIRST probes the already-running Excel instance
+      (``GetObject(Class="Excel.Application")``) -- the user's Excel.
+      A ``DispatchEx`` app cannot see workbooks open in another process,
+      and opening a second copy of an already-open file yields a ReadOnly
+      workbook whose ``Save()`` silently does nothing.  If the path is
+      open there and (``Saved`` is False or ``ReadOnly``) this raises
+      :class:`WorkbookLockedError`.  If it is open, saved and writable,
+      that workbook is reused (``opened_by_us=False``).
+    * Also checks *app*'s own ``Workbooks`` (same rule).
+    * Otherwise opens from disk via *app* (the ``DispatchEx`` instance).
+      For a writable open, a lock file without a reachable running Excel
+      also raises :class:`WorkbookLockedError` (another process holds it).
 
     The caller saves (when writing) and closes the workbook **only if**
     ``opened_by_us`` is True (see :func:`close_workbook_if_opened`); a
     workbook that was already open belongs to the user and must be left open.
+    After saving, verify with :func:`save_workbook_verified` /
+    :func:`verify_saved_on_disk` that the disk file really changed.
     """
     if not Path(path).is_file():
         raise FileNotFoundError(f"workbook not found: {path}")
-    target = os.path.normcase(os.path.abspath(str(path)))
+    target = _norm_path(path)
+
+    def _check_open(wb, where: str):
+        saved = bool(getattr(wb, "Saved", True))
+        readonly = bool(getattr(wb, "ReadOnly", False))
+        if not saved or readonly:
+            raise WorkbookLockedError(
+                f"workbook is open in Excel ({where}) with Saved={saved} "
+                f"ReadOnly={readonly}: {path} "
+                "(save/close it in Excel, then retry; refusing to open a "
+                "second copy whose Save() would silently no-op)"
+            )
+        return wb
+
+    # 1) Probe the user's already-running Excel FIRST.
+    running_wb = probe_running_excel_workbook(path)
+    if running_wb is not None:
+        if read_only:
+            return running_wb, False
+        return _check_open(running_wb, "running Excel instance"), False
+
+    # 2) Same-instance workbooks (e.g. reopened by this DispatchEx app).
     try:
         workbooks = list(app.Workbooks)
     except Exception:
@@ -268,14 +371,37 @@ def open_saved_workbook(app, path: str, read_only: bool = False):
             full = wb.FullName
         except Exception:
             continue
-        if full and os.path.normcase(os.path.abspath(str(full))) == target:
-            if not bool(getattr(wb, "Saved", True)):
+        if full and _norm_path(full) == target:
+            if read_only:
+                return wb, False
+            return _check_open(wb, "this Excel instance"), False
+
+    # 3) Lock file present but no reachable running Excel -> held elsewhere.
+    if not read_only:
+        try:
+            if _lock_file_path(path).exists():
                 raise WorkbookLockedError(
-                    f"workbook is open in Excel with unsaved edits: {path} "
-                    "(save or close it in Excel, then retry)"
+                    f"workbook lock file present (open in another Excel?): {path}"
                 )
-            return wb, False
+        except WorkbookLockedError:
+            raise
+        except OSError:
+            pass
     wb = app.Workbooks.Open(str(path), ReadOnly=bool(read_only))
+    if not read_only:
+        try:
+            if bool(getattr(wb, "ReadOnly", False)):
+                try:
+                    wb.Close(SaveChanges=False)
+                except Exception:
+                    pass
+                raise WorkbookLockedError(
+                    f"workbook opened ReadOnly (already open elsewhere): {path}"
+                )
+        except WorkbookLockedError:
+            raise
+        except Exception:
+            pass
     return wb, True
 
 
