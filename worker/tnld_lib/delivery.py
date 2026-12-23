@@ -323,10 +323,23 @@ def _used_last_row(ws) -> int:
 
 
 def _last_data_row(ws, used_last: int) -> int:
+    # A summary detail row has a truck, delivery, or invoice. Styled blank
+    # template rows and formula-free placeholders are not considered data.
+    # Excel's UsedRange can reach row 65202 on real workbooks because of stray
+    # formatting, so find the last populated cell per detail column with
+    # End(xlUp) instead of reading every row over COM.
+    xl_up = -4162
     last = 0
+    try:
+        bottom = int(ws.Rows.Count)
+        for col in (3, 5, 6):
+            row_num = int(ws.Cells(bottom, col).End(xl_up).Row)
+            if row_num > last:
+                last = row_num
+        return last if last else 5
+    except Exception:
+        last = 0
     for row_num in range(1, max(used_last, 6) + 1):
-        # A summary detail row has a truck, delivery, or invoice. Styled blank
-        # template rows and formula-free placeholders are not considered data.
         values = [ws.Cells(row_num, col).Value for col in (3, 5, 6)]
         if any(value not in (None, "") for value in values):
             last = row_num
@@ -481,8 +494,10 @@ def append_summary_rows(
                     if any(value not in (None, "") for value in occupied):
                         raise WorkbookLayoutError(f"Refusing to overwrite nonblank summary template row {row_num}.")
 
-                merge_scan_last = max(used_last + len(rows) + 50, last + 50)
-                merges = _merge_addresses(ws, tuple(_COLUMN_NUMBERS.values()), merge_scan_last)
+                # Only merges that touch the existing last row or the new block
+                # matter to the layout plan. Scanning further (UsedRange can be
+                # 65202 rows) means tens of thousands of slow COM property reads.
+                merges = _merge_addresses(ws, tuple(_COLUMN_NUMBERS.values()), max(last, existing_last))
                 previous = _row_snapshot(ws, existing_last) if existing_last > 5 else None
                 plan = plan_summary_layout(rows, existing_last, merges, previous)
 

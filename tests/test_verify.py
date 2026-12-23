@@ -18,6 +18,10 @@ from tnld_lib.excel import backup_file, excel_usable, sha256_file, sync_copy  # 
 from tnld_lib.transit import plan_transit_groups, transit_rows_from_computed  # noqa: E402
 from tnld_lib.verify import (  # noqa: E402
     CHECK_NAMES,
+    _coerce_excel_date,
+    _dates_equal,
+    _grid_values,
+    _vertical_formulas,
     aggregate_checks,
     check_borders_static,
     check_old_rows_unchanged_static,
@@ -403,6 +407,35 @@ class TestOldVHeaderRows(unittest.TestCase):
             self.assertFalse(result["ok"])
             chk = [c for c in result["checks"] if c["name"] == "operation_v_formulas_intact"][0]
             self.assertFalse(chk["ok"])
+
+
+class TestExcelComHelpers(unittest.TestCase):
+    def test_excel_serial_date_reads_as_real_date(self):
+        self.assertEqual(_coerce_excel_date(46377.0), date(2026, 12, 21))
+        self.assertTrue(_dates_equal(46377, "2026-12-21"))
+        self.assertFalse(_dates_equal(46377, "2026-12-20"))
+
+    def test_single_row_grid_unwraps_nested_tuple(self):
+        class FakeRange:
+            def __init__(self, raw):
+                self._raw = raw
+            @property
+            def Value2(self):
+                return self._raw
+            @property
+            def Formula(self):
+                return self._raw
+        class FakeWS:
+            def __init__(self, raw):
+                self._raw = raw
+            def Range(self, a, b):
+                return FakeRange(self._raw)
+            def Cells(self, r, c):
+                return (r, c)
+        ws = FakeWS((("truck", "gasoil", 42000.0),))
+        self.assertEqual(_grid_values(ws, 149, 149, 1, 3), [["truck", "gasoil", 42000.0]])
+        col = FakeWS((('=IF(A1<0,"x","y")',), ('=IF(A2<0,"x","y")',)))
+        self.assertEqual(_vertical_formulas(col, 8, 9, 22), ['=IF(A1<0,"x","y")', '=IF(A2<0,"x","y")'])
 
 
 class TestPasteSequenceCopiesFormats(unittest.TestCase):

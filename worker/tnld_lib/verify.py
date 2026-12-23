@@ -30,8 +30,10 @@ from __future__ import annotations
 import math
 import os
 import re
+import shutil
 import sys
-from datetime import date, datetime
+import tempfile
+from datetime import date, datetime, timedelta
 
 from .excel import ExcelUnavailableError, excel_app, sha256_file
 from .transit import (
@@ -416,21 +418,40 @@ def _expected_transit_date_supply(expected_transit_rows, i: int):
     return None, None
 
 
-def _dates_equal(a, b) -> bool:
-    if a is None or b is None:
-        return a is None and b is None
-    def _to_date(v):
-        if isinstance(v, datetime):
-            return v.date()
-        if isinstance(v, date):
-            return v
-        text = str(v).strip()
-        for fmt in ("%Y-%m-%d", "%d.%m.%Y"):
+def _excel_serial_to_date(value):
+    """Convert an Excel date serial (Value2 of a date cell) to a date."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not (1 <= number < 2958466):
+        return None
+    return (datetime(1899, 12, 30) + timedelta(days=number)).date()
+
+
+def _coerce_excel_date(value):
+    """Best-effort conversion of a COM Value2 reading to a ``date``."""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    serial = _excel_serial_to_date(value)
+    if serial is not None:
+        return serial
+    if isinstance(value, str):
+        text = value.strip()
+        for fmt in ("%Y-%m-%d", "%d.%m.%Y", "%d-%b-%y", "%d-%b-%Y", "%d/%m/%Y"):
             try:
                 return datetime.strptime(text, fmt).date()
             except ValueError:
                 continue
-        return text
+    return value
+
+
+def _dates_equal(a, b) -> bool:
+    if a is None or b is None:
+        return a is None and b is None
+    def _to_date(v):
+        return _coerce_excel_date(v)
     return _to_date(a) == _to_date(b)
 
 
@@ -642,11 +663,52 @@ def _find_sheet(workbook, wanted: str):
     return None
 
 
+def _find_pttlao_sheet(workbook):
+    """Locate the PTT-LAO comparison sheet.
+
+    The real workbook names it ``Transit Operation to PTT-LAO``; older
+    fixtures used ``PTT-LAO`` / ``PTTLAO``.  Match the exact names first,
+    then any sheet containing the PTT-LAO marker (never the TNLD sheet).
+    """
+    for ws in workbook.Worksheets:
+        try:
+            name = str(ws.Name).strip().upper()
+        except Exception:
+            continue
+        if name in ("PTT-LAO", "PTTLAO", "PTT LAO"):
+            return ws
+    for ws in workbook.Worksheets:
+        try:
+            name = str(ws.Name).strip().upper()
+        except Exception:
+            continue
+        compact = name.replace(" ", "")
+        if ("PTT-LAO" in name or "PTTLAO" in compact) and "TNLD" not in name:
+            return ws
+    return None
+
+
 def _cell(ws, row, col):
     try:
         return ws.Cells(row, col).Value2
     except Exception:
         return None
+
+
+def _merged_cell_value(ws, row, col):
+    """Value shown for a cell, taking the top-left of a merged area.
+
+    Excel clears every cell of a vertical merge except the top-left one
+    (Transit date in A and supply in Z are merged per group), so a raw
+    ``Cells.Value2`` read returns None for the covered rows.
+    """
+    try:
+        cell = ws.Cells(row, col)
+        if cell.MergeCells:
+            return cell.MergeArea.Cells(1, 1).Value2
+        return cell.Value2
+    except Exception:
+        return _cell(ws, row, col)
 
 
 def _used_last_row(ws) -> int:
@@ -656,11 +718,58 @@ def _used_last_row(ws) -> int:
         return 0
 
 
+def _grid_values(ws, first_row: int, last_row: int, col_first: int, col_last: int) -> list[list]:
+    """Read a rectangular block in ONE COM call (2D list), fast on .xls."""
+    nrows = last_row - first_row + 1
+    ncols = col_last - col_first + 1
+    if nrows <= 0 or ncols <= 0:
+        return []
+    raw = ws.Range(ws.Cells(first_row, col_first), ws.Cells(last_row, col_last)).Value2
+    if nrows == 1 and ncols == 1:
+        return [[raw]]
+    if nrows == 1:
+        if isinstance(raw, (tuple, list)):
+            seq = list(raw)
+        else:
+            seq = [raw]
+        # pywin32 wraps a single-row range as a 1-tuple holding the row
+        # values, e.g. ((v1, v2, ..., vN),); unwrap it before indexing.
+        if len(seq) == 1 and ncols > 1 and isinstance(seq[0], (tuple, list)):
+            seq = list(seq[0])
+        if len(seq) == 1 and ncols > 1:
+            seq = seq * ncols
+        return [seq[:ncols]]
+    if ncols == 1:
+        seq = list(raw) if isinstance(raw, (tuple, list)) else [raw] * nrows
+        return [[(seq[i][0] if isinstance(seq[i], (tuple, list)) else seq[i])] for i in range(nrows)]
+    return [[raw[i][j] for j in range(ncols)] for i in range(nrows)]
+
+
+def _vertical_formulas(ws, first_row: int, last_row: int, col: int) -> list:
+    if last_row < first_row:
+        return []
+    raw = ws.Range(ws.Cells(first_row, col), ws.Cells(last_row, col)).Formula
+    if not isinstance(raw, (tuple, list)):
+        return [raw] * (last_row - first_row + 1)
+    seq = list(raw)
+    # pywin32 returns a 2D tuple for multi-row ranges: ((f1,), (f2,), ...).
+    return [item[0] if isinstance(item, (tuple, list)) and len(item) == 1 else item for item in seq]
+
+
 def _snapshot(ws, first_row: int, last_row: int, col_first: int, col_last: int) -> list[dict]:
-    rows = []
-    for r in range(first_row, last_row + 1):
-        rows.append({chr(ord("A") + c - 1): _cell(ws, r, c) for c in range(col_first, col_last + 1)})
-    return rows
+    if last_row < first_row:
+        return []
+    try:
+        grid = _grid_values(ws, first_row, last_row, col_first, col_last)
+        return [
+            {chr(ord("A") + c - 1): grid[ri][c - col_first] for c in range(col_first, col_last + 1)}
+            for ri in range(last_row - first_row + 1)
+        ]
+    except Exception:
+        rows = []
+        for r in range(first_row, last_row + 1):
+            rows.append({chr(ord("A") + c - 1): _cell(ws, r, c) for c in range(col_first, col_last + 1)})
+        return rows
 
 
 def _merged_ranges(ws) -> list[tuple[int, int, str]]:
@@ -676,8 +785,11 @@ def _merged_ranges(ws) -> list[tuple[int, int, str]]:
     except Exception:
         last = 0
     seen = set()
+    # Only single-column vertical merges in A (date) and Z (supply) are part
+    # of the layout contract; checking two columns is ~13x fewer COM calls
+    # than scanning every cell A..Z.
     for r in range(1, last + 1):
-        for c in range(1, 27):
+        for c in (1, 26):
             try:
                 cell = ws.Cells(r, c)
                 if not cell.MergeCells:
@@ -720,10 +832,8 @@ def _layout_from_workbook(ws_tr, row_map, rows_hint=None) -> dict:
     last = max(int(m["transit_row"]) for m in row_map)
     entries = []
     for r in range(first, last + 1):
-        raw_date = _cell(ws_tr, r, 1)
-        if isinstance(raw_date, datetime):
-            raw_date = raw_date.date()
-        entries.append({"date": raw_date, "supply": _cell(ws_tr, r, 26)})
+        raw_date = _coerce_excel_date(_merged_cell_value(ws_tr, r, 1))
+        entries.append({"date": raw_date, "supply": _merged_cell_value(ws_tr, r, 26)})
     plan = plan_transit_groups(entries, first)
     heights = {}
     for r in range(first, last + 1):
@@ -853,117 +963,149 @@ def verify_after_write(delivery_path: str, transit_path: str, period: str,
         ]
 
     try:
-        with excel_app(visible=False) as app:
-            # --- delivery workbook (read-only) ---
+        # Excel can rewrite a few OLE metadata bytes of a .xls file even when
+        # it is opened ReadOnly.  Verification must not alter the saved
+        # workbooks (that also breaks the sync-copy sha256 check), so COM
+        # reads a throwaway copy of each file.
+        with tempfile.TemporaryDirectory(prefix="tnld-verify-") as tmp_dir:
+            def _copy_for_read(src, tag):
+                folder = os.path.join(tmp_dir, tag)
+                os.makedirs(folder, exist_ok=True)
+                dst = os.path.join(folder, os.path.basename(str(src)))
+                shutil.copy2(str(src), dst)
+                return dst
+
+            delivery_copy = None
             if delivery_path and os.path.isfile(str(delivery_path)):
-                wb_d = app.Workbooks.Open(str(delivery_path), ReadOnly=True)
-                try:
-                    has_delivery_map = bool(row_map) and all(
-                        isinstance(m, dict) and m.get("delivery_row") not in (None, "")
-                        for m in row_map
-                    )
-                    # Only pass when row_map actually carries delivery rows;
-                    # otherwise stay unverified (None).
-                    delivery_rows_added = None
-                    if has_delivery_map:
-                        target_sheets = [
-                            ws for ws in wb_d.Worksheets
-                            if str(ws.Name).strip().upper().startswith("TNLD")
-                            and "SUMMERY" not in str(ws.Name).upper()
-                        ]
-                        present = 0
-                        for m in row_map:
-                            found = False
-                            for ws in target_sheets:
-                                if _cell(ws, int(m["delivery_row"]), 1) not in (None, ""):
-                                    found = True
-                                    break
-                            present += 1 if found else 0
-                        delivery_rows_added = present == len(row_map)
-                finally:
-                    wb_d.Close(SaveChanges=False)
-
-            # --- transit workbook (read-only, fresh hidden instance) ---
-            wb_t = app.Workbooks.Open(str(transit_path), ReadOnly=True)
-            try:
-                try:
-                    calculation = int(app.Calculation)
-                except Exception:
-                    calculation = None
-                ws_op = _find_sheet(wb_t, OPERATION_SHEET)
-                ws_tr = _find_sheet(wb_t, TRANSIT_SHEET)
-                if ws_op is not None and row_map:
-                    operation_values = []
-                    v_formulas = []
-                    for m in row_map:
-                        r = int(m["operation_row"])
-                        row_vals = {
-                            chr(ord("a") + c - 1): _cell(ws_op, r, c) for c in range(1, 25)
-                        }
-                        row_vals["operation_row"] = r
-                        operation_values.append(row_vals)
-                        try:
-                            v_formulas.append(ws_op.Cells(r, 22).Formula)
-                        except Exception:
-                            v_formulas.append(None)
-                if ws_tr is not None and row_map:
-                    transit_values = []
-                    for m in row_map:
-                        r = int(m["transit_row"])
-                        transit_values.append(
-                            {chr(ord("A") + c - 1): _cell(ws_tr, r, c) for c in range(1, 27)}
-                        )
-                    layout = _layout_from_workbook(ws_tr, row_map)
-                    if layout["plan"] is not None:
-                        border_readings = _read_border_readings(ws_tr, layout["plan"])
-                        layout["border_readings"] = border_readings
-                # PTT-LAO / old rows within the same workbook: compare rows
-                # before the new block against the backup when provided.
-                ws_ptt = _find_sheet(wb_t, "PTT-LAO") or _find_sheet(wb_t, "PTTLAO")
-                if ws_ptt is not None:
-                    last = _used_last_row(ws_ptt)
-                    pttlao_after = _snapshot(ws_ptt, 1, last, 1, 26)
-                if row_map and ws_op is not None:
-                    first_new = min(int(m["operation_row"]) for m in row_map)
-                    old_after = _snapshot(ws_op, 1, first_new - 1, 1, 24)
-                    # Old-row V check: DATA rows only (8..first_new-1).
-                    # Rows 1..7 are headers with no V formula on the real
-                    # file (only V8:V148 hold the nested IF) -- including
-                    # them made operation_v_formulas_intact always fail.
-                    # A row counts as a data row when column A is non-empty.
-                    data_row_numbers = [
-                        r for r in old_data_rows(first_new)
-                        if _cell(ws_op, r, 1) not in (None, "")
-                    ]
-                    old_v_formulas = []
-                    for r in data_row_numbers:
-                        try:
-                            old_v_formulas.append(ws_op.Cells(r, 22).Formula)
-                        except Exception:
-                            old_v_formulas.append(None)
-                if row_map and ws_tr is not None:
-                    first_new_tr = min(int(m["transit_row"]) for m in row_map)
-                    old_transit_after = _old_transit_snapshot(ws_tr, first_new_tr)
-            finally:
-                wb_t.Close(SaveChanges=False)
-
-            # --- backup comparison (old rows + PTT-LAO) ---
+                delivery_copy = _copy_for_read(delivery_path, "delivery")
+            transit_copy = None
+            if transit_path and os.path.isfile(str(transit_path)):
+                transit_copy = _copy_for_read(transit_path, "transit")
             backup_transit = backup_paths.get("transit") if isinstance(backup_paths, dict) else None
+            backup_copy = None
             if backup_transit and os.path.isfile(str(backup_transit)):
-                wb_b = app.Workbooks.Open(str(backup_transit), ReadOnly=True)
-                try:
-                    ws_bop = _find_sheet(wb_b, OPERATION_SHEET)
-                    ws_btr = _find_sheet(wb_b, TRANSIT_SHEET)
-                    ws_bptt = _find_sheet(wb_b, "PTT-LAO") or _find_sheet(wb_b, "PTTLAO")
-                    if ws_bop is not None and old_after is not None:
-                        old_before = _snapshot(ws_bop, 1, len(old_after), 1, 24)
-                    if ws_btr is not None and old_transit_after is not None:
-                        n_old = len(old_transit_after.get("values") or [])
-                        old_transit_before = _old_transit_snapshot(ws_btr, n_old + 1)
-                    if ws_bptt is not None and pttlao_after is not None:
-                        pttlao_before = _snapshot(ws_bptt, 1, len(pttlao_after), 1, 26)
-                finally:
-                    wb_b.Close(SaveChanges=False)
+                backup_copy = _copy_for_read(backup_transit, "backup")
+
+            with excel_app(visible=False) as app:
+                # --- delivery workbook (read-only copy) ---
+                if delivery_copy:
+                    wb_d = app.Workbooks.Open(delivery_copy, ReadOnly=True)
+                    try:
+                        has_delivery_map = bool(row_map) and all(
+                            isinstance(m, dict) and m.get("delivery_row") not in (None, "")
+                            for m in row_map
+                        )
+                        # Only pass when row_map actually carries delivery rows;
+                        # otherwise stay unverified (None).
+                        delivery_rows_added = None
+                        if has_delivery_map:
+                            target_sheets = [
+                                ws for ws in wb_d.Worksheets
+                                if str(ws.Name).strip().upper().startswith("TNLD")
+                                and "SUMMERY" not in str(ws.Name).upper()
+                            ]
+                            present = 0
+                            for m in row_map:
+                                found = False
+                                for ws in target_sheets:
+                                    if _cell(ws, int(m["delivery_row"]), 1) not in (None, ""):
+                                        found = True
+                                        break
+                                present += 1 if found else 0
+                            delivery_rows_added = present == len(row_map)
+                    finally:
+                        wb_d.Close(SaveChanges=False)
+
+                # --- transit workbook (read-only copy, fresh hidden instance) ---
+                if transit_copy:
+                    wb_t = app.Workbooks.Open(transit_copy, ReadOnly=True)
+                    try:
+                        try:
+                            calculation = int(app.Calculation)
+                        except Exception:
+                            calculation = None
+                        ws_op = _find_sheet(wb_t, OPERATION_SHEET)
+                        ws_tr = _find_sheet(wb_t, TRANSIT_SHEET)
+                        if ws_op is not None and row_map:
+                            operation_values = []
+                            v_formulas = []
+                            for m in row_map:
+                                r = int(m["operation_row"])
+                                values = _grid_values(ws_op, r, r, 1, 24)[0]
+                                row_vals = {
+                                    chr(ord("a") + c - 1): values[c - 1] for c in range(1, 25)
+                                }
+                                row_vals["operation_row"] = r
+                                operation_values.append(row_vals)
+                                try:
+                                    v_formulas.append(ws_op.Cells(r, 22).Formula)
+                                except Exception:
+                                    v_formulas.append(None)
+                        if ws_tr is not None and row_map:
+                            transit_values = []
+                            for m in row_map:
+                                r = int(m["transit_row"])
+                                values = _grid_values(ws_tr, r, r, 1, 26)[0]
+                                row_vals = {
+                                    chr(ord("A") + c - 1): values[c - 1] for c in range(1, 27)
+                                }
+                                # Date (A) and supply (Z) are merged per group: the
+                                # value shown for every covered row is the top-left one.
+                                row_vals["A"] = _merged_cell_value(ws_tr, r, 1)
+                                row_vals["Z"] = _merged_cell_value(ws_tr, r, 26)
+                                transit_values.append(row_vals)
+                            layout = _layout_from_workbook(ws_tr, row_map)
+                            if layout["plan"] is not None:
+                                border_readings = _read_border_readings(ws_tr, layout["plan"])
+                                layout["border_readings"] = border_readings
+                        # PTT-LAO / old rows within the same workbook: compare rows
+                        # before the new block against the backup when provided.
+                        ws_ptt = _find_pttlao_sheet(wb_t)
+                        if ws_ptt is not None:
+                            last = _used_last_row(ws_ptt)
+                            pttlao_after = _snapshot(ws_ptt, 1, last, 1, 26)
+                        if row_map and ws_op is not None:
+                            first_new = min(int(m["operation_row"]) for m in row_map)
+                            old_after = _snapshot(ws_op, 1, first_new - 1, 1, 24)
+                            # Old-row V check: DATA rows only (8..first_new-1).
+                            # Rows 1..7 are headers with no V formula on the real
+                            # file (only V8:V148 hold the nested IF) -- including
+                            # them made operation_v_formulas_intact always fail.
+                            # A row counts as a data row when column A is non-empty.
+                            data_row_numbers = [
+                                r for r in old_data_rows(first_new)
+                                if r - 1 < len(old_after) and old_after[r - 1].get("A") not in (None, "")
+                            ]
+                            old_v_formulas = []
+                            if data_row_numbers:
+                                base = min(data_row_numbers)
+                                seq = _vertical_formulas(ws_op, base, max(data_row_numbers), 22)
+                                old_v_formulas = [
+                                    seq[r - base] if 0 <= r - base < len(seq) else None
+                                    for r in data_row_numbers
+                                ]
+                        if row_map and ws_tr is not None:
+                            first_new_tr = min(int(m["transit_row"]) for m in row_map)
+                            old_transit_after = _old_transit_snapshot(ws_tr, first_new_tr)
+                    finally:
+                        wb_t.Close(SaveChanges=False)
+
+                # --- backup comparison (old rows + PTT-LAO), on a copy ---
+                if backup_copy:
+                    wb_b = app.Workbooks.Open(backup_copy, ReadOnly=True)
+                    try:
+                        ws_bop = _find_sheet(wb_b, OPERATION_SHEET)
+                        ws_btr = _find_sheet(wb_b, TRANSIT_SHEET)
+                        ws_bptt = _find_pttlao_sheet(wb_b)
+                        if ws_bop is not None and old_after is not None:
+                            old_before = _snapshot(ws_bop, 1, len(old_after), 1, 24)
+                        if ws_btr is not None and old_transit_after is not None:
+                            n_old = len(old_transit_after.get("values") or [])
+                            old_transit_before = _old_transit_snapshot(ws_btr, n_old + 1)
+                        if ws_bptt is not None and pttlao_after is not None:
+                            pttlao_before = _snapshot(ws_bptt, 1, len(pttlao_after), 1, 26)
+                    finally:
+                        wb_b.Close(SaveChanges=False)
     except ExcelUnavailableError as exc:
         errors.append(str(exc))
     except Exception as exc:
