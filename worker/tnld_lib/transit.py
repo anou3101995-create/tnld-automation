@@ -338,6 +338,33 @@ def _entry_supply(entry, supply_map=None) -> str:
     return supply_canonical(_row_supply_source(entry), supply_map)
 
 
+_EXCEL_EPOCH = date(1899, 12, 30)
+
+
+def _excel_date_serial(value) -> int:
+    """Excel serial day number for a date/ISO string.
+
+    Assigning a ``datetime`` through pywin32 converts it as UTC and shifts
+    the serial back by the local timezone offset (Asia/Vientiane = -7h), so
+    the date lands on the previous day.  Assigning the serial number itself
+    is timezone-independent; the cell number format makes it display as a
+    date.
+    """
+    parsed = None
+    if isinstance(value, datetime):
+        parsed = value.date()
+    elif isinstance(value, date):
+        parsed = value
+    elif isinstance(value, str) and len(value) == 10 and value[4] == "-" and value[7] == "-":
+        try:
+            parsed = date.fromisoformat(value)
+        except ValueError:
+            parsed = None
+    if parsed is None:
+        raise ValueError(f"unrecognised date value for Transit column A: {value!r}")
+    return (parsed - _EXCEL_EPOCH).days
+
+
 def plan_transit_groups(rows, start_row: int, supply_map=None) -> dict:
     """Plan date/supply groups, merges and borders for new Transit rows.
 
@@ -504,6 +531,29 @@ def _last_data_row(ws, col: int = 1, before_row=None) -> int:
     return 0
 
 
+def _transit_last_data_row(ws) -> int:
+    """Last data row before the footer tables (TOTAL / PRODUCT blocks).
+
+    The Transit sheet keeps blank pre-formatted rows and two footer tables
+    below the last data row; scanning upward from UsedRange would pick up a
+    footer cell and copy footer merges into the appended rows.
+    """
+    try:
+        last = int(ws.UsedRange.Row) + int(ws.UsedRange.Rows.Count) - 1
+    except Exception:
+        last = 1
+    footer_row = None
+    for r in range(1, last + 1):
+        val = _cell_value(ws, r, 1)
+        if isinstance(val, str) and val.strip().upper().startswith(("TOTAL", "SUMMARY", "PRODUCT")):
+            footer_row = r
+            break
+    last_data = _last_data_row(ws, col=2, before_row=footer_row)
+    if last_data <= 1:
+        last_data = _last_data_row(ws, col=1, before_row=footer_row)
+    return last_data
+
+
 def _operation_first_new_row(ws) -> int:
     """First appended row: after last data row, before any Summary block."""
     summary_row = None
@@ -647,7 +697,8 @@ def append_operation_and_transit(transit_path: str, period: str, rows: list[dict
     before_snapshot = None
     try:
         with excel_app(visible=False) as app:
-            ensure_automatic_calculation(app)
+            # Excel rejects Application.Calculation before any workbook is
+            # open; set it only after the workbook has been opened.
             before_snapshot = file_snapshot(transit_path)
             workbook, opened_by_us = open_saved_workbook(app, transit_path, read_only=False)
             ensure_automatic_calculation(app)
@@ -692,7 +743,7 @@ def append_operation_and_transit(transit_path: str, period: str, rows: list[dict
             transit_plan_rows = transit_rows_from_computed(
                 computed_values, rows, supply_map
             )
-            tr_last_existing = _last_data_row(ws_tr, col=2) or _last_data_row(ws_tr, col=1)
+            tr_last_existing = _transit_last_data_row(ws_tr)
             tr_first = tr_last_existing + 1
             template_tr_row = tr_last_existing if tr_last_existing >= 1 else None
             plan = plan_transit_groups(transit_plan_rows, tr_first, supply_map)
@@ -701,7 +752,8 @@ def append_operation_and_transit(transit_path: str, period: str, rows: list[dict
                 r = tr_first + entry["index"]
                 if template_tr_row:
                     _copy_template_row(ws_tr, template_tr_row, r)
-                ws_tr.Cells(r, 1).Value2 = entry["cells"]["A"]  # date value
+                ws_tr.Cells(r, 1).Value2 = _excel_date_serial(entry["cells"]["A"])  # real date serial
+                ws_tr.Cells(r, 1).NumberFormat = "dd.mm.yyyy"
                 for col in range(2, 26):  # B..Y <- Operation A..X
                     ws_tr.Cells(r, col).Value2 = entry["values_b_y"][col - 2]
                 ws_tr.Cells(r, 26).Value2 = entry["cells"]["Z"]
