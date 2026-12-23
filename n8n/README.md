@@ -72,3 +72,15 @@ A valid request should return HTTP 202 with `accepted: true`. An invalid or miss
 ## Activation checklist
 
 Before activation, verify that `TNLD_AUTO_DIR` points to the intended local worker, the worker precheck returns valid JSON, Excel is closed or saved, the log directory is writable, the error workflow is selected in the main workflow settings, and the webhook test returns the expected status. Activate the error workflow first, then the main workflow. Do not activate this workflow against live workbooks until the owner has completed the local shadow-run/acceptance process.
+
+### n8n service account and webhook shell
+
+The Windows account running the n8n service must have `python.exe` on its `PATH` (or the workflow command must be changed locally to an absolute Python path). Restart the n8n service after changing environment variables so the service account receives `TNLD_AUTO_DIR` and `TNLD_WEBHOOK_TOKEN`.
+
+The equivalent `curl.exe` test is:
+
+```powershell
+curl.exe -i -X POST "http://127.0.0.1:5678/webhook/tnld-run" -H "Content-Type: application/json" -H "x-tnld-token: $env:TNLD_WEBHOOK_TOKEN" --data "{}"
+```
+
+The workflow uses Windows `cmd` exit normalization (`& exit /b 0`) so the worker's JSON stdout is parsed even when its contractually expected exit code is 1. Run output is parsed and gated on `ok`/`status` before verify; verify output is separately gated on `ok` and an empty error list before success notification. Log branches use PowerShell Execute Command nodes, avoiding Code-node filesystem builtins and Node task-runner restrictions.

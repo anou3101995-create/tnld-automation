@@ -14,16 +14,17 @@
     },
     {
       "parameters": {
-        "jsCode": "const fs = require('fs'); const path = require('path');\nconst dir = process.env.TNLD_AUTO_DIR; if (!dir) throw new Error('TNLD_AUTO_DIR is not set');\nconst logDir = path.join(dir,'logs'); fs.mkdirSync(logDir,{recursive:true});\nfs.appendFileSync(path.join(logDir,'n8n-tnld-error.log'), JSON.stringify({at:new Date().toISOString(),workflow:'TNLD Error Notifications',level:'error',error:$json})+'\\n','utf8');\nreturn [{json:{...$json,logged:true}}];"
+        "command": "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$dir=$env:TNLD_AUTO_DIR; if (-not $dir) { exit 1 }; $log=Join-Path $dir 'logs\\n8n-tnld-error.log'; New-Item -ItemType Directory -Force -Path (Split-Path $log) | Out-Null; $entry=@{at=(Get-Date).ToUniversalTime().ToString('o'); workflow='TNLD Error Notifications'; level='error'} | ConvertTo-Json -Compress; Add-Content -LiteralPath $log -Value $entry -Encoding UTF8\""
       },
       "id": "log-error",
       "name": "Log Error",
-      "type": "n8n-nodes-base.code",
-      "typeVersion": 2,
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
       "position": [
         260,
         0
-      ]
+      ],
+      "onError": "continueRegularOutput"
     },
     {
       "parameters": {
