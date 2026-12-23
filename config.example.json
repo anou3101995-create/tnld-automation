@@ -1,0 +1,46 @@
+{
+  "active_period": "auto",
+  "timezone": "Asia/Vientiane",
+  "schedule": "17:40",
+  "backup_dir": "C:/TNLD-Automation/placeholder/backups",
+  "log_dir": "C:/TNLD-Automation/placeholder/logs",
+  "data_dir": "C:/TNLD-Automation/placeholder/data",
+  "summary_sheet_prefix": "SUMMERY",
+  "pttlao_sheet_prefix": "SUMMERY PTTLAO",
+  "supply_map": {
+    "Thailoil": "Thai Oil",
+    "Thai Oil": "Thai Oil",
+    "PTTGC": "PTTGC",
+    "IRPC": "IRPC",
+    "SRPC": "SRPC"
+  },
+  "flag_thresholds": {
+    "lrt30_qty_tolerance": 0.03,
+    "density_min": 0.70,
+    "density_max": 0.90,
+    "density_peer_delta": 0.005,
+    "invoice_digits": 10
+  },
+  "periods": {
+    "2026-12": {
+      "delivery": "C:/TNLD-Automation/placeholder/delivery-2026-12.xlsx",
+      "transit": "C:/TNLD-Automation/placeholder/transit-2026-12.xls",
+      "sync_copies": [
+        "C:/TNLD-Automation/placeholder/sync/transit-2026-12.xls"
+      ],
+      "archive_dir": "C:/TNLD-Automation/placeholder/archive/2026-12",
+      "summary_sheet_prefix": "SUMMERY",
+      "pttlao_sheet_prefix": "SUMMERY PTTLAO"
+    },
+    "2027-01": {
+      "delivery": "C:/TNLD-Automation/placeholder/delivery-2027-01.xlsx",
+      "transit": "C:/TNLD-Automation/placeholder/transit-2027-01.xls",
+      "sync_copies": [
+        "C:/TNLD-Automation/placeholder/sync/transit-2027-01.xls"
+      ],
+      "archive_dir": "C:/TNLD-Automation/placeholder/archive/2027-01",
+      "summary_sheet_prefix": "SUMMERY",
+      "pttlao_sheet_prefix": "SUMMERY PTTLAO"
+    }
+  }
+}
