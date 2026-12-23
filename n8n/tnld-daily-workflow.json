@@ -1,0 +1,567 @@
+{
+  "name": "TNLD Daily Auto",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "40 17 * * *"
+            }
+          ]
+        }
+      },
+      "id": "schedule-trigger",
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "notes": "Runs daily at 17:40 in Asia/Vientiane. Catch-up: n8n must be running; after downtime, trigger manually or use the webhook because Schedule Trigger does not replay missed executions."
+    },
+    {
+      "parameters": {},
+      "id": "manual-trigger",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "tnld-run",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-post-/webhook/tnld-run",
+      "name": "Webhook POST /webhook/tnld-run",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "token-match",
+              "leftValue": "={{$json.headers && ($json.headers[\"x-tnld-token\"] || $json.headers[\"X-TNLD-Token\"])}}",
+              "rightValue": "={{$env.TNLD_WEBHOOK_TOKEN}}",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "check-webhook-token",
+      "name": "Check Webhook Token",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        260,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"ok\":true,\"accepted\":true,\"message\":\"TNLD run accepted\"}",
+        "options": {
+          "responseCode": 202
+        }
+      },
+      "id": "webhook-accepted",
+      "name": "Webhook Accepted",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        500,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"ok\":false,\"error\":\"invalid webhook token\"}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "webhook-rejected",
+      "name": "Webhook Rejected",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        500,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "command": "python \"{{$env.TNLD_AUTO_DIR}}/worker/tnld_auto.py\" precheck --json"
+      },
+      "id": "precheck:-tnld_auto.py",
+      "name": "Precheck: tnld_auto.py",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        760,
+        80
+      ],
+      "alwaysOutputData": false,
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000,
+      "onError": "continueErrorOutput",
+      "notes": "Worker must print exactly one JSON object per the repository CLI contract."
+    },
+    {
+      "parameters": {
+        "jsCode": "const raw = String($json.stdout ?? '').trim();\nlet parsed;\ntry { parsed = JSON.parse(raw); } catch (error) { parsed = {ok:false, command:'precheck', status:'error', flags:[], message:`Invalid worker JSON: ${error.message}`, raw}; }\nreturn [{json: parsed}];"
+      },
+      "id": "parse-precheck-json",
+      "name": "Parse Precheck JSON",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1000,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "rules",
+        "value1": "={{$json.status}}",
+        "rules": {
+          "rules": [
+            {
+              "operation": "equal",
+              "value2": "ok"
+            },
+            {
+              "operation": "equal",
+              "value2": "no_new"
+            },
+            {
+              "operation": "equal",
+              "value2": "flag"
+            },
+            {
+              "operation": "equal",
+              "value2": "locked"
+            },
+            {
+              "operation": "equal",
+              "value2": "error"
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "id": "precheck-status-switch",
+      "name": "Precheck Status Switch",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 2.2,
+      "position": [
+        1240,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "command": "python \"{{$env.TNLD_AUTO_DIR}}/worker/tnld_auto.py\" run --json"
+      },
+      "id": "run:-tnld_auto.py",
+      "name": "Run: tnld_auto.py",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        1480,
+        -40
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "command": "python \"{{$env.TNLD_AUTO_DIR}}/worker/tnld_auto.py\" verify --json"
+      },
+      "id": "verify:-tnld_auto.py",
+      "name": "Verify: tnld_auto.py",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        1720,
+        -40
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const raw = String($json.stdout ?? '').trim();\nlet parsed;\ntry { parsed = JSON.parse(raw); } catch (error) { parsed = {ok:false, command:'verify', status:'error', errors:[`Invalid worker JSON: ${error.message}`], raw}; }\nreturn [{json: parsed}];"
+      },
+      "id": "parse-verify-json",
+      "name": "Parse Verify JSON",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1960,
+        -40
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const fs = require('fs');\nconst path = require('path');\nconst dir = process.env.TNLD_AUTO_DIR;\nif (!dir) throw new Error('TNLD_AUTO_DIR is not set');\nconst logDir = path.join(dir, 'logs'); fs.mkdirSync(logDir, {recursive:true});\nconst entry = {at:new Date().toISOString(), workflow:'TNLD Daily Auto', level:'info', status:'success', data:$json};\nfs.appendFileSync(path.join(logDir, 'n8n-tnld.log'), JSON.stringify(entry)+'\\n', 'utf8');\nreturn [{json:{...$json, logged:true, telegram:'disabled-placeholder'}}];"
+      },
+      "id": "notify-success",
+      "name": "Notify Success",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        -40
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const fs = require('fs'); const path = require('path');\nconst dir = process.env.TNLD_AUTO_DIR; if (!dir) throw new Error('TNLD_AUTO_DIR is not set');\nconst logDir = path.join(dir,'logs'); fs.mkdirSync(logDir,{recursive:true});\nfs.appendFileSync(path.join(logDir,'n8n-tnld.log'), JSON.stringify({at:new Date().toISOString(),workflow:'TNLD Daily Auto',level:'info',status:'no_new',data:$json})+'\\n','utf8');\nreturn [{json:{...$json,logged:true,telegram:'disabled-placeholder'}}];"
+      },
+      "id": "notify-no-new-data",
+      "name": "Notify No New Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1480,
+        160
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const fs = require('fs'); const path = require('path');\nconst dir = process.env.TNLD_AUTO_DIR; if (!dir) throw new Error('TNLD_AUTO_DIR is not set');\nconst logDir = path.join(dir,'logs'); fs.mkdirSync(logDir,{recursive:true});\nfs.appendFileSync(path.join(logDir,'n8n-tnld.log'), JSON.stringify({at:new Date().toISOString(),workflow:'TNLD Daily Auto',level:'warning',status:'flag',action:'human review required',data:$json})+'\\n','utf8');\nreturn [{json:{...$json,logged:true,telegram:'disabled-placeholder',message:$json.message || 'Flags require human review; no workbook write performed.'}}];"
+      },
+      "id": "notify-flag",
+      "name": "Notify Flag",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1480,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const fs = require('fs'); const path = require('path');\nconst dir = process.env.TNLD_AUTO_DIR; if (!dir) throw new Error('TNLD_AUTO_DIR is not set');\nconst logDir = path.join(dir,'logs'); fs.mkdirSync(logDir,{recursive:true});\nfs.appendFileSync(path.join(logDir,'n8n-tnld.log'), JSON.stringify({at:new Date().toISOString(),workflow:'TNLD Daily Auto',level:'warning',status:'locked',action:'save or close Excel and retry',data:$json})+'\\n','utf8');\nreturn [{json:{...$json,logged:true,telegram:'disabled-placeholder',message:$json.message || 'Workbook is locked or unsaved; no write performed.'}}];"
+      },
+      "id": "notify-locked",
+      "name": "Notify Locked",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1480,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const fs = require('fs'); const path = require('path');\nconst dir = process.env.TNLD_AUTO_DIR; if (!dir) throw new Error('TNLD_AUTO_DIR is not set');\nconst logDir = path.join(dir,'logs'); fs.mkdirSync(logDir,{recursive:true});\nfs.appendFileSync(path.join(logDir,'n8n-tnld.log'), JSON.stringify({at:new Date().toISOString(),workflow:'TNLD Daily Auto',level:'error',status:'error',data:$json})+'\\n','utf8');\nreturn [{json:{...$json,logged:true,telegram:'disabled-placeholder',message:$json.message || 'TNLD automation failed; inspect the log and error workflow.'}}];"
+      },
+      "id": "notify-error",
+      "name": "Notify Error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1480,
+        760
+      ]
+    },
+    {
+      "parameters": {
+        "notes": "Intentionally disabled. To enable, replace with Telegram node and configure TNLD_TELEGRAM_BOT_TOKEN and TNLD_TELEGRAM_CHAT_ID via the host credential/environment policy; never commit secrets."
+      },
+      "id": "telegram-optional-disabled-placeholder",
+      "name": "Telegram Optional Disabled Placeholder",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        2440,
+        180
+      ]
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Precheck: tnld_auto.py",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Trigger": {
+      "main": [
+        [
+          {
+            "node": "Precheck: tnld_auto.py",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook POST /webhook/tnld-run": {
+      "main": [
+        [
+          {
+            "node": "Check Webhook Token",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Webhook Token": {
+      "main": [
+        [
+          {
+            "node": "Webhook Accepted",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Precheck: tnld_auto.py",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Webhook Rejected",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Precheck: tnld_auto.py": {
+      "main": [
+        [
+          {
+            "node": "Parse Precheck JSON",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Notify Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Precheck JSON": {
+      "main": [
+        [
+          {
+            "node": "Precheck Status Switch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Precheck Status Switch": {
+      "main": [
+        [
+          {
+            "node": "Run: tnld_auto.py",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Notify No New Data",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Notify Flag",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Notify Locked",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Notify Error",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Notify Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run: tnld_auto.py": {
+      "main": [
+        [
+          {
+            "node": "Verify: tnld_auto.py",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Notify Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify: tnld_auto.py": {
+      "main": [
+        [
+          {
+            "node": "Parse Verify JSON",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Notify Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Verify JSON": {
+      "main": [
+        [
+          {
+            "node": "Notify Success",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify Success": {
+      "main": [
+        [
+          {
+            "node": "Telegram Optional Disabled Placeholder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify No New Data": {
+      "main": [
+        [
+          {
+            "node": "Telegram Optional Disabled Placeholder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify Flag": {
+      "main": [
+        [
+          {
+            "node": "Telegram Optional Disabled Placeholder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify Locked": {
+      "main": [
+        [
+          {
+            "node": "Telegram Optional Disabled Placeholder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify Error": {
+      "main": [
+        [
+          {
+            "node": "Telegram Optional Disabled Placeholder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Vientiane",
+    "saveManualExecutions": true,
+    "saveExecutionProgress": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "errorWorkflow": "TNLD Error Notifications"
+  },
+  "versionId": "tnld-daily-v1",
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "tags": []
+}
