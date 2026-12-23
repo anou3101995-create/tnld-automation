@@ -1,0 +1,15 @@
+# local runtime files - never commit real paths, ledger or customer data
+__pycache__/
+*.pyc
+.venv/
+config.json
+data/
+backups/
+logs/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.tmp
+reports/*.xlsx
