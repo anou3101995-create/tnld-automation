@@ -12,6 +12,7 @@ from datetime import date
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "worker"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from tnld_lib.excel import backup_file, excel_usable, sha256_file, sync_copy  # noqa: E402
 from tnld_lib.transit import plan_transit_groups, transit_rows_from_computed  # noqa: E402
@@ -25,15 +26,21 @@ from tnld_lib.verify import (  # noqa: E402
     check_transit_layout_static,
     is_v_formula_intact,
     is_v_nested_if_shape,
+    filter_old_data_v_formulas,
     normalize_sync_copies,
+    old_data_rows,
+    OPERATION_FIRST_DATA_ROW,
     values_equal,
     verify_after_write,
     verify_static,
 )
 from tnld_lib.excel import file_snapshot, verify_saved_on_disk  # noqa: E402
-from tnld_lib.transit import _set_border, _XL_CONTINUOUS, _XL_WEIGHT_MEDIUM, _XL_WEIGHT_THIN  # noqa: E402
+from tnld_lib.transit import _set_border, _XL_CONTINUOUS, _XL_PASTE_ALL, _XL_PASTE_FORMATS, _XL_PASTE_FORMULAS_AND_NUMBER_FORMATS, _XL_WEIGHT_MEDIUM, _XL_WEIGHT_THIN, TEMPLATE_ROW_PASTE_SEQUENCE  # noqa: E402
 
-from test_transit import SUPPLY_MAP, computed_for, synthetic_19_rows  # noqa: E402
+try:
+    from test_transit import SUPPLY_MAP, computed_for, synthetic_19_rows  # noqa: E402
+except ImportError:  # -t . : tests is a package, sibling is tests.test_transit
+    from tests.test_transit import SUPPLY_MAP, computed_for, synthetic_19_rows  # noqa: E402
 
 
 def full_static_kwargs(tmpdir):
@@ -350,6 +357,71 @@ class TestReviewFixes(unittest.TestCase):
             f.write_bytes(b"after-changed")
             after = verify_saved_on_disk(str(f), before)
             self.assertEqual(after["sha256"], sha256_file(str(f)))
+
+
+class TestOldVHeaderRows(unittest.TestCase):
+    def test_first_data_row_is_8(self):
+        self.assertEqual(OPERATION_FIRST_DATA_ROW, 8)
+
+    def test_old_data_rows_exclude_headers_1_to_7(self):
+        self.assertEqual(old_data_rows(149), list(range(8, 149)))
+        self.assertEqual(old_data_rows(12), [8, 9, 10, 11])
+        self.assertEqual(old_data_rows(8), [])
+
+    def test_old_data_rows_intersect_data_rows_only(self):
+        self.assertEqual(old_data_rows(20, data_rows=[1, 2, 8, 9, 99]), [8, 9])
+
+    def test_filter_excludes_header_formulas(self):
+        nested = '=IF(L8<0,IF(L8<-9,"a","b"),"c")'
+        by_row = {r: None for r in range(1, 8)}  # headers: no formula
+        by_row.update({r: nested for r in range(8, 149)})
+        filtered = filter_old_data_v_formulas(by_row, 149)
+        self.assertEqual(len(filtered), 141)
+        self.assertTrue(all(is_v_nested_if_shape(f) for f in filtered))
+
+    def test_verify_static_passes_with_header_rows_formula_free(self):
+        # Header rows 1-7 have no V formula; data rows 8+ do. The filtered
+        # old-V list must pass (this was the always-fail defect).
+        with tempfile.TemporaryDirectory() as tmp:
+            kwargs = full_static_kwargs(tmp)
+            nested = '=IF(L8<0,IF(L8<-9,"a","b"),"c")'
+            by_row = {r: None for r in range(1, 8)}
+            by_row.update({r: nested for r in range(8, 149)})
+            kwargs["old_v_formulas"] = filter_old_data_v_formulas(by_row, 149)
+            result = verify_static(**kwargs)
+            chk = [c for c in result["checks"] if c["name"] == "operation_v_formulas_intact"][0]
+            self.assertTrue(chk["ok"], chk)
+
+    def test_verify_static_still_fails_if_data_row_v_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kwargs = full_static_kwargs(tmp)
+            nested = '=IF(L8<0,IF(L8<-9,"a","b"),"c")'
+            by_row = {r: nested for r in range(8, 149)}
+            by_row[100] = None  # a genuine data row lost its formula
+            kwargs["old_v_formulas"] = filter_old_data_v_formulas(by_row, 149)
+            result = verify_static(**kwargs)
+            self.assertFalse(result["ok"])
+            chk = [c for c in result["checks"] if c["name"] == "operation_v_formulas_intact"][0]
+            self.assertFalse(chk["ok"])
+
+
+class TestPasteSequenceCopiesFormats(unittest.TestCase):
+    def test_template_row_paste_uses_paste_all(self):
+        self.assertEqual(_XL_PASTE_ALL, -4104)
+        self.assertEqual(TEMPLATE_ROW_PASTE_SEQUENCE, (-4104,))
+        # -4123 alone loses styles; -4122 alone loses formulas: neither may
+        # be the ONLY paste step for a whole template row.
+        self.assertNotEqual(TEMPLATE_ROW_PASTE_SEQUENCE, (_XL_PASTE_FORMULAS_AND_NUMBER_FORMATS,))
+        self.assertNotEqual(TEMPLATE_ROW_PASTE_SEQUENCE, (_XL_PASTE_FORMATS,))
+        self.assertIn(_XL_PASTE_ALL, TEMPLATE_ROW_PASTE_SEQUENCE)
+
+    def test_seed_sequence_copies_formulas_and_formats(self):
+        # xlPasteAll (-4104) copies everything incl. formats/styles; assert
+        # the chosen constant is PasteAll (not the old -4123-only defect).
+        self.assertEqual(_XL_PASTE_FORMULAS_AND_NUMBER_FORMATS, -4123)
+        self.assertEqual(_XL_PASTE_FORMATS, -4122)
+        for paste_type in TEMPLATE_ROW_PASTE_SEQUENCE:
+            self.assertEqual(paste_type, _XL_PASTE_ALL)
 
 
 @unittest.skipUnless(excel_usable(), "Excel COM unavailable off-Windows: verify_after_write COM path skipped on Linux/cloud")

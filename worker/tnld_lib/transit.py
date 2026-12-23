@@ -85,6 +85,7 @@ __all__ = [
     "transit_rows_from_computed",
     "plan_transit_groups",
     "is_v_nested_if_shape",
+    "TEMPLATE_ROW_PASTE_SEQUENCE",
     "append_operation_and_transit",
 ]
 
@@ -446,13 +447,18 @@ def plan_transit_groups(rows, start_row: int, supply_map=None) -> dict:
 # Excel COM writer (Windows only)
 # ---------------------------------------------------------------------------
 
-# xlPasteFormats (-4122) copies styles ONLY -- formulas in E,M,P..X/V would
-# stay blank.  xlPasteFormulasAndNumberFormats (-4123) copies formulas +
-# number formats; for blank target rows we copy the WHOLE template row
-# (values/formulas + formats) and then overwrite only the input columns.
+# Whole-template-row copies use xlPasteAll (-4104): values/formulas AND
+# number formats, fonts, bold, alignment, fills and borders.  Neither
+# xlPasteFormats (-4122, styles only -- formulas in E,M,P..X/V would stay
+# blank) nor xlPasteFormulasAndNumberFormats (-4123, formulas+number
+# formats but NO cell styles/fonts/fills) is sufficient on its own; the
+# re-review proved -4123-only seeding loses template formatting.
 _XL_PASTE_FORMATS = -4122
 _XL_PASTE_FORMULAS_AND_NUMBER_FORMATS = -4123
 _XL_PASTE_ALL = -4104
+# Paste sequence for a whole template row: PasteAll in one step (preferred).
+# Kept as a named sequence so tests can assert formats are copied too.
+TEMPLATE_ROW_PASTE_SEQUENCE = (_XL_PASTE_ALL,)
 _XL_CONTINUOUS = 1  # xlContinuous: the ONLY valid LineStyle for a solid border
 _XL_WEIGHT_MEDIUM = -4138  # xlMedium goes on Weight, NOT LineStyle
 _XL_WEIGHT_THIN = 2  # xlThin weight
@@ -552,14 +558,16 @@ def _is_nested_if_formula(formula) -> bool:
 
 
 def _seed_blank_row_formulas(ws, template_row: int, target_row: int) -> None:
-    """Seed a blank Operation row from *template_row* (formulas + formats).
+    """Seed a blank Operation row from *template_row* (whole row copy).
 
-    Uses xlPasteFormulasAndNumberFormats (-4123) -- NOT xlPasteFormats
-    (-4122), which would leave computed columns E,M,P..X/V blank.  Fails
-    loudly (RuntimeError) if column V has no nested-IF formula afterwards.
+    Uses xlPasteAll (-4104) -- formulas, number formats AND styles/fonts/
+    fills/borders/alignment from the template row.  (-4123 alone loses
+    styles; -4122 alone loses formulas.)  Fails loudly (RuntimeError) if
+    column V has no nested-IF formula afterwards.
     """
     ws.Rows(template_row).Copy()
-    ws.Rows(target_row).PasteSpecial(_XL_PASTE_FORMULAS_AND_NUMBER_FORMATS)
+    for paste_type in TEMPLATE_ROW_PASTE_SEQUENCE:
+        ws.Rows(target_row).PasteSpecial(paste_type)
     v_formula = _cell_formula(ws, target_row, 22)  # V
     if not _is_nested_if_formula(v_formula):
         raise RuntimeError(
@@ -567,6 +575,13 @@ def _seed_blank_row_formulas(ws, template_row: int, target_row: int) -> None:
             f"after seeding from template row {template_row} (got {v_formula!r}); "
             "refusing to write rows without their computed formulas"
         )
+
+
+def _copy_template_row(ws, template_row: int, target_row: int) -> None:
+    """Copy a whole template row (values/formulas + all formatting)."""
+    ws.Rows(template_row).Copy()
+    for paste_type in TEMPLATE_ROW_PASTE_SEQUENCE:
+        ws.Rows(target_row).PasteSpecial(paste_type)
 
 
 def _apply_merges(ws, plan: dict) -> None:
@@ -685,8 +700,7 @@ def append_operation_and_transit(transit_path: str, period: str, rows: list[dict
             for entry in transit_plan_rows:
                 r = tr_first + entry["index"]
                 if template_tr_row:
-                    ws_tr.Rows(template_tr_row).Copy()
-                    ws_tr.Rows(r).PasteSpecial(_XL_PASTE_FORMULAS_AND_NUMBER_FORMATS)
+                    _copy_template_row(ws_tr, template_tr_row, r)
                 ws_tr.Cells(r, 1).Value2 = entry["cells"]["A"]  # date value
                 for col in range(2, 26):  # B..Y <- Operation A..X
                     ws_tr.Cells(r, col).Value2 = entry["values_b_y"][col - 2]

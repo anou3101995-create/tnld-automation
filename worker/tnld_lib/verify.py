@@ -54,6 +54,9 @@ __all__ = [
     "check_old_rows_unchanged_static",
     "check_borders_static",
     "check_old_transit_unchanged_static",
+    "old_data_rows",
+    "filter_old_data_v_formulas",
+    "OPERATION_FIRST_DATA_ROW",
     "is_v_formula_intact",
     "is_v_nested_if_shape",
     "normalize_sync_copies",
@@ -79,6 +82,42 @@ _XL_MEDIUM = _XL_WEIGHT_MEDIUM  # back-compat alias
 _XL_THIN = _XL_WEIGHT_THIN
 _EDGE_LEFT, _EDGE_TOP, _EDGE_BOTTOM, _EDGE_RIGHT = 7, 8, 9, 10
 _INSIDE_VERTICAL, _INSIDE_HORIZONTAL = 11, 12
+
+#: Operation sheet header occupies rows 1..7; the first data row is 8
+#: (on the real file only V8:V148 hold the nested-IF formula).  The
+#: old-row V check must therefore NEVER include rows 1..7.
+OPERATION_FIRST_DATA_ROW = 8
+
+
+def old_data_rows(first_new_row: int, first_data_row: int = OPERATION_FIRST_DATA_ROW,
+                  data_rows=None) -> list[int]:
+    """Actual old Operation DATA row numbers (< *first_new_row*).
+
+    Starts at *first_data_row* (8 by default -- rows 1..7 are headers and
+    hold no V formula).  When *data_rows* (iterable of row numbers known
+    to be data rows) is given, intersect with it so only genuine data
+    rows are returned.
+    """
+    rows = list(range(int(first_data_row), int(first_new_row)))
+    if data_rows is not None:
+        allowed = {int(r) for r in data_rows}
+        rows = [r for r in rows if r in allowed]
+    return rows
+
+
+def filter_old_data_v_formulas(formulas_by_row: dict, first_new_row: int,
+                               first_data_row: int = OPERATION_FIRST_DATA_ROW,
+                               data_rows=None) -> list:
+    """V formulas for old DATA rows only, from a ``{row: formula}`` map.
+
+    Header rows (1..7) and any non-data row are excluded even when present
+    in the map.  Missing data-row entries yield ``None`` (which the V
+    shape check then correctly rejects).
+    """
+    return [
+        formulas_by_row.get(r)
+        for r in old_data_rows(first_new_row, first_data_row, data_rows)
+    ]
 
 
 def _check(name: str, ok: bool, detail: str = "") -> dict:
@@ -482,6 +521,9 @@ def verify_static(expected_rows: int = 0, row_map=None, operation_values=None,
     elif not all(is_v_nested_if_shape(f) for f in v_formulas):
         add(_check("operation_v_formulas_intact", False,
                    "a new-row V cell is not a nested-IF formula"))
+    elif old_v_formulas is not None and len(old_v_formulas) == 0:
+        add(_check("operation_v_formulas_intact", False,
+                   "unverified: no old data-row V formulas checked"))
     elif old_v_formulas is not None and not all(is_v_nested_if_shape(f) for f in old_v_formulas):
         add(_check("operation_v_formulas_intact", False,
                    "an old-row V cell is not a nested-IF formula"))
@@ -884,8 +926,17 @@ def verify_after_write(delivery_path: str, transit_path: str, period: str,
                 if row_map and ws_op is not None:
                     first_new = min(int(m["operation_row"]) for m in row_map)
                     old_after = _snapshot(ws_op, 1, first_new - 1, 1, 24)
+                    # Old-row V check: DATA rows only (8..first_new-1).
+                    # Rows 1..7 are headers with no V formula on the real
+                    # file (only V8:V148 hold the nested IF) -- including
+                    # them made operation_v_formulas_intact always fail.
+                    # A row counts as a data row when column A is non-empty.
+                    data_row_numbers = [
+                        r for r in old_data_rows(first_new)
+                        if _cell(ws_op, r, 1) not in (None, "")
+                    ]
                     old_v_formulas = []
-                    for r in range(1, first_new):
+                    for r in data_row_numbers:
                         try:
                             old_v_formulas.append(ws_op.Cells(r, 22).Formula)
                         except Exception:
