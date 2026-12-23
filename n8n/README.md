@@ -9,7 +9,7 @@ These files define the L1 n8n workflows for the TNLD daily Excel automation. The
 
 ## Prerequisites
 
-1. Install n8n 2.x locally on the Windows PC that has Python, Excel, and the TNLD worker directory. Keep n8n bound to localhost; do not expose port 5678 directly to the internet.
+1. Install n8n locally on the Windows PC that has Python, Excel, and the TNLD worker directory (tested locally with n8n 1.123.111 on Node 22). Keep n8n bound to localhost; do not expose port 5678 directly to the internet.
 2. Confirm the worker can run from the PC with:
 
    ```powershell
@@ -20,6 +20,7 @@ These files define the L1 n8n workflows for the TNLD daily Excel automation. The
 3. Set the environment variables for the n8n process before starting or restarting n8n:
 
    - `TNLD_AUTO_DIR` — absolute path to the TNLD automation repository directory. The workflow builds the worker path as `TNLD_AUTO_DIR/worker/tnld_auto.py`; use a Windows path such as `C:\TNLD\tnld-automation`.
+   - `TNLD_CONFIG` — optional, read by the worker itself: absolute path to the `config.json` to use. Leave unset to use `<TNLD_AUTO_DIR>/config.json` (live). Point it at a shadow/replay `config.json` while testing so the schedule and webhook never touch live workbooks.
    - `TNLD_WEBHOOK_TOKEN` — a long random token used only to authorize the manual webhook. Do not put its value in this repository or in an exported workflow.
    - `TNLD_TELEGRAM_BOT_TOKEN` — optional, reserved for a future Telegram node; not used by the supplied workflows.
    - `TNLD_TELEGRAM_CHAT_ID` — optional, reserved for a future Telegram node; not used by the supplied workflows.
@@ -39,8 +40,9 @@ These files define the L1 n8n workflows for the TNLD daily Excel automation. The
 1. Open n8n and import `n8n/tnld-daily-workflow.json` from **Workflows → Import from File**.
 2. Import `n8n/tnld-error-workflow.json` as a second workflow.
 3. In the main workflow, confirm the workflow timezone is `Asia/Vientiane` and the Schedule Trigger is `40 17 * * *` (17:40 every day).
-4. In the main workflow settings, set the error workflow to **TNLD Error Notifications** if n8n does not preserve the imported `errorWorkflow` setting automatically.
-5. Keep both workflows inactive while checking the local environment. Use **Execute Workflow** on the main workflow for a controlled manual run, then activate both only after the local worker precheck is understood.
+4. In the main workflow settings, select **TNLD Error Notifications** as the Error Workflow. n8n stores the workflow ID there, and the error workflow itself does not need to be activated. Older imports kept the name as text; if errors never reach the error workflow, re-select it in the UI or set `settings.errorWorkflow` to the error workflow's ID.
+5. The main workflow's Webhook node must keep its `webhookId` (already in the JSON). Without it n8n registers the webhook under a workflow-scoped path and `POST /webhook/tnld-run` returns 404 even when the workflow is active. Older imports made before this fix need a fresh import or a manual check.
+6. Activate the main workflow only after the local worker precheck is understood. While testing, keep `TNLD_CONFIG` pointed at a shadow/replay config so writes stay on disposable workbook copies.
 
 ## Trigger and safety behavior
 
