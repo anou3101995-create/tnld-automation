@@ -13,6 +13,7 @@ let
         {"date_s", "refinery", "product"},
         {
             {"TruckCount", each List.Count(List.Distinct(List.RemoveNulls([truck]))), Int64.Type},
+            {"RowCount", each Table.RowCount(_), Int64.Type},
             {"QuantityL", each List.Sum(List.RemoveNulls([quantity_l])), type number},
             {"Lrt30L", each List.Sum(List.RemoveNulls([lrt30_l])), type number},
             {"LossGainL", each List.Sum(List.RemoveNulls([loss_gain_l])), type number},
@@ -31,6 +32,6 @@ let
     ),
     RemovedHelper = Table.RemoveColumns(AddFlagCount, {"SourceRows"}),
     Renamed = Table.RenameColumns(RemovedHelper, {{"date_s", "Date"}, {"refinery", "Refinery"}, {"product", "Product"}}),
-    Typed = Table.TransformColumnTypes(Renamed, {{"Date", type date}, {"Refinery", type text}, {"Product", type text}, {"TruckCount", Int64.Type}, {"QuantityL", type number}, {"Lrt30L", type number}, {"LossGainL", type number}, {"FlagCount", Int64.Type}})
+    Typed = Table.TransformColumnTypes(Renamed, {{"Date", type date}, {"Refinery", type text}, {"Product", type text}, {"TruckCount", Int64.Type}, {"RowCount", Int64.Type}, {"QuantityL", type number}, {"Lrt30L", type number}, {"LossGainL", type number}, {"FlagCount", Int64.Type}})
 in
     Typed

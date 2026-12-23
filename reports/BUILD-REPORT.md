@@ -6,10 +6,10 @@ This guide is for **yo** on the Owner PC. It builds `reports/TNLD_Auto_Report.xl
 
 1. Open Excel 2021 on the Owner PC.
 2. Create a blank workbook and save it as `TNLD_Auto_Report.xlsx` in the report folder under the configured `RootPath`.
-3. In a worksheet named `Config`, create two one-cell Excel tables or named cells:
-   - `Period`: value `2026-12` for the first build.
+3. In a worksheet named `Config`, create two named single cells. Do not convert them to Excel tables. The M scripts read the named-cell value through `[Column1]`:
+   - `Period`: format the cell as **Text before entering the value**, then enter `2026-12` for the first build. Excel can coerce `2026-12` into a date and `Text.From` would then produce a localized date.
    - `RootPath`: the full path to the `Shared\TNLD-Automation\` folder, with or without the final backslash.
-4. Select the `Period` cell, use **Formulas > Define Name**, and set the name to `Period`.
+4. Select the `Period` cell, use **Formulas > Define Name**, and set the name to `Period`. Confirm the cell's number format is **Text**.
 5. Select the `RootPath` cell, use **Formulas > Define Name**, and set the name to `RootPath`.
 6. Confirm that `RootPath\config.json` exists and that its `periods` object contains an entry for the selected period. The entry's `delivery` value is the Delivery `.xlsx` path.
 
@@ -22,9 +22,9 @@ For each query, use **Data > Get Data > From Other Sources > Blank Query**, open
 | Query | Source and purpose | Output columns |
 |---|---|---|
 | `qRegister` | UTF-8 `data\register.csv`, typed ledger rows filtered to `Period` | `batch_id`, `run_at`, `source_workbook`, `source_sheet`, `source_row`, `source_fingerprint`, `truck`, `refinery`, `delivery_no`, `invoice_no`, `product`, `quantity_l`, `lrt30_l`, `temp_orig`, `den_orig`, `loaded_date`, `received_date`, `temp_recv`, `den_recv`, `remark`, `po`, `im4`, `date_s`, `status`, `flags_json`, `summary_row`, `operation_row`, `transit_row`, `period` |
-| `qDailyPreview` | Delivery workbook configured for `Period`; daily sheets only | `period`, `source_sheet`, `source_row`, `truck`, `refinery`, `delivery_no`, `invoice_no`, `product`, `quantity_l`, `lrt30_l`, `temp_orig`, `den_orig`, `loaded_date`, `received_date`, `temp_recv`, `den_recv`, `remark`, `po`, `im4`, `date_s` |
+| `qDailyPreview` | Delivery workbook configured for `Period`; daily sheets only | `period`, `source_sheet`, `source_row`, `truck`, `refinery`, `delivery_no`, `invoice_no`, `product`, `quantity_l`, `lrt30_l`, `temp_orig`, `den_orig`, `loaded_date`, `received_date`, `temp_recv`, `den_recv`, `remark`, `po`, `im4`, `date_s`, `date_error` |
 | `qChecks` | Checks `qDailyPreview` and `qRegister` | `CheckCode`, `Severity`, `Sheet`, `Row`, `Truck`, `Invoice`, `Delivery`, `Value`, `Message` |
-| `qDailySummary` | Groups the daily preview | `Date`, `Refinery`, `Product`, `TruckCount`, `QuantityL`, `Lrt30L`, `LossGainL`, `FlagCount` |
+| `qDailySummary` | Groups the daily preview | `Date`, `Refinery`, `Product`, `TruckCount`, `RowCount`, `QuantityL`, `Lrt30L`, `LossGainL`, `FlagCount` |
 | `qReconcile` | Compares daily preview, ledger, and summary by date | `Date`, `DailyRowCount`, `LedgerRowCount`, `SummaryRowCount`, `DailyQuantityL`, `LedgerQuantityL`, `SummaryQuantityL`, `DailyLedgerRowDiff`, `DailyLedgerQuantityDiffL`, `DailySummaryRowDiff`, `DailySummaryQuantityDiffL`, `Status` |
 
 `qDailyPreview` skips the first four rows of each selected sheet, promotes row 5 to headers, maps headers by name, ignores an extra tank column, and fills down merged `Refinery`, `PO`, `IM4 no.`, and `Date` values. It keeps sheets whose trimmed name starts with `TNLD ` and excludes names starting with `SUMMERY`.

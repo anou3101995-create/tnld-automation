@@ -7,7 +7,7 @@ let
     DailyNamed = Table.RenameColumns(DailyGrouped, {{"date_s", "Date"}}),
     LedgerGrouped = Table.Group(Ledger, {"date_s"}, {{"LedgerRowCount", Table.RowCount, Int64.Type}, {"LedgerQuantityL", each List.Sum(List.RemoveNulls([quantity_l])), type number}}),
     LedgerNamed = Table.RenameColumns(LedgerGrouped, {{"date_s", "Date"}}),
-    SummaryGrouped = Table.Group(Summary, {"Date"}, {{"SummaryRowCount", each List.Sum([TruckCount]), Int64.Type}, {"SummaryQuantityL", each List.Sum(List.RemoveNulls([QuantityL])), type number}}),
+    SummaryGrouped = Table.Group(Summary, {"Date"}, {{"SummaryRowCount", each List.Sum([RowCount]), Int64.Type}, {"SummaryQuantityL", each List.Sum(List.RemoveNulls([QuantityL])), type number}}),
     JoinLedger = Table.NestedJoin(DailyNamed, {"Date"}, LedgerNamed, {"Date"}, "Ledger", JoinKind.FullOuter),
     ExpandLedger = Table.ExpandTableColumn(JoinLedger, "Ledger", {"Date", "LedgerRowCount", "LedgerQuantityL"}, {"LedgerDate", "LedgerRowCount", "LedgerQuantityL"}),
     WithDate1 = Table.AddColumn(ExpandLedger, "ReconcileDate", each if [Date] <> null then [Date] else [LedgerDate], type date),

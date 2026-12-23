@@ -21,7 +21,7 @@ let
     HeaderKey = (value as any) as text =>
         let
             s = Text.Lower(Text.Trim(Text.From(value))),
-            k = Text.Replace(Text.Replace(Text.Replace(s, "°", ""), ".", ""), " ", "")
+            k = Text.Replace(Text.Replace(Text.Replace(Text.Replace(Text.Replace(s, "°", ""), ".", ""), " ", ""), "(", ""), ")", "")
         in k,
     HeaderAliases = [
         no = "No.",
@@ -43,8 +43,10 @@ let
         let
             raw = if value = null then null else Text.Trim(Text.From(value)),
             parsed = if value = null or raw = "" then null else try Date.From(value) otherwise null,
-            parsedText = if parsed <> null or raw = "" then parsed else try Date.FromText(raw, "en-GB") otherwise null
+            rawSlash = if raw = null then null else Text.Replace(raw, ".", "/"),
+            parsedText = if parsed <> null or raw = "" then parsed else try Date.FromText(raw, "en-GB") otherwise try Date.FromText(rawSlash, "en-GB") otherwise null
         in parsedText,
+    IsBlank = (value as any) as logical => value = null or Text.Trim(Text.From(value)) = "",
     ParseNumber = (value as any) as nullable number =>
         let
             raw = if value = null then null else Text.Trim(Text.Replace(Text.From(value), ",", "")),
@@ -52,7 +54,20 @@ let
         in result,
     ReadSheet = (sheetName as text, sheetData as table) as table =>
         let
-            DataRows = Table.Skip(sheetData, 4),
+            DataRowsRaw = Table.Skip(sheetData, 4),
+            FirstColumn = Table.ColumnNames(DataRowsRaw){0},
+            DataRecords = Table.ToRecords(DataRowsRaw),
+            IsBoundary = (row as record) as logical =>
+                let
+                    values = Record.FieldValues(row),
+                    firstValue = Record.FieldOrDefault(row, FirstColumn, null),
+                    firstText = if IsBlank(firstValue) then "" else Text.Upper(Text.Trim(Text.From(firstValue))),
+                    blankRow = List.AllTrue(List.Transform(values, each IsBlank(_))),
+                    footerRow = List.Contains({"TOTAL", "SUMMY"}, firstText)
+                in blankRow or footerRow,
+            BoundaryPosition = List.PositionOf(List.Transform(DataRecords, each IsBoundary(_)), true),
+            DataRowCount = if BoundaryPosition < 0 then Table.RowCount(DataRowsRaw) else BoundaryPosition,
+            DataRows = Table.FirstN(DataRowsRaw, DataRowCount),
             Headers = Table.PromoteHeaders(DataRows, [PromoteAllScalars = true]),
             OriginalNames = Table.ColumnNames(Headers),
             MappedNames = List.Transform(OriginalNames, each Record.FieldOrDefault(HeaderAliases, HeaderKey(_), _)),
@@ -84,15 +99,17 @@ let
             WithRemark = Table.AddColumn(WithProduct, "remark", each if [REMARK] = null then null else Text.Trim(Text.From([REMARK])), type text),
             WithPO = Table.AddColumn(WithRemark, "po", each if [PO] = null then null else Text.Trim(Text.From([PO])), type text),
             WithIM4 = Table.AddColumn(WithPO, "im4", each if [#"IM4 no."] = null then null else Text.Trim(Text.From([#"IM4 no."])), type text),
+            DataOnly = Table.SelectRows(WithIM4, each not (IsBlank([truck]) and IsBlank([delivery_no]) and IsBlank([invoice_no]) and IsBlank([quantity_l]) and IsBlank([lrt30_l]))),
+            WithDateError = Table.AddColumn(DataOnly, "date_error", each if [date_s] = null then "INVALID_DATE" else null, type text),
             Output = Table.SelectColumns(
-                WithIM4,
-                {"period", "source_sheet", "source_row", "truck", "refinery", "delivery_no", "invoice_no", "product", "quantity_l", "lrt30_l", "temp_orig", "den_orig", "loaded_date", "received_date", "temp_recv", "den_recv", "remark", "po", "im4", "date_s"},
+                WithDateError,
+                {"period", "source_sheet", "source_row", "truck", "refinery", "delivery_no", "invoice_no", "product", "quantity_l", "lrt30_l", "temp_orig", "den_orig", "loaded_date", "received_date", "temp_recv", "den_recv", "remark", "po", "im4", "date_s", "date_error"},
                 MissingField.UseNull
             )
         in Output,
     PerSheet = List.Transform(Table.ToRecords(SheetRows), each ReadSheet(Text.From([Item]), [Data])),
-    Combined = if List.Count(PerSheet) = 0 then #table({"period", "source_sheet", "source_row", "truck", "refinery", "delivery_no", "invoice_no", "product", "quantity_l", "lrt30_l", "temp_orig", "den_orig", "loaded_date", "received_date", "temp_recv", "den_recv", "remark", "po", "im4", "date_s"}, {}) else Table.Combine(PerSheet),
-    PeriodFiltered = if Period = "All" then Table.SelectRows(Combined, each [date_s] <> null) else Table.SelectRows(Combined, each [date_s] <> null and Date.ToText([date_s], "yyyy-MM") = Period),
+    Combined = if List.Count(PerSheet) = 0 then #table({"period", "source_sheet", "source_row", "truck", "refinery", "delivery_no", "invoice_no", "product", "quantity_l", "lrt30_l", "temp_orig", "den_orig", "loaded_date", "received_date", "temp_recv", "den_recv", "remark", "po", "im4", "date_s", "date_error"}, {}) else Table.Combine(PerSheet),
+    PeriodFiltered = if Period = "All" then Combined else Table.SelectRows(Combined, each [date_s] = null or Date.ToText([date_s], "yyyy-MM") = Period),
     Typed = Table.TransformColumnTypes(PeriodFiltered, {{"source_row", Int64.Type}, {"quantity_l", type number}, {"lrt30_l", type number}, {"temp_orig", type number}, {"den_orig", type number}, {"temp_recv", type number}, {"den_recv", type number}, {"loaded_date", type date}, {"received_date", type date}, {"date_s", type date}})
 in
     Typed

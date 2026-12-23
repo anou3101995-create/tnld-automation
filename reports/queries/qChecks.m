@@ -40,6 +40,11 @@ let
             Product = Text.Upper(AsText(Record.FieldOrDefault(row, "product", null))),
             ValidProduct = {"GASOIL", "REGULAR", "REGULAR91"},
             InvalidProduct = if Product <> "" and not List.Contains(ValidProduct, Product) then {MakeCheck(row, "INVALID_PRODUCT", "Blocking", Product, "Product must be Gasoil, REGULAR, or REGULAR91.")} else {},
+            DateS = try Date.From(Record.FieldOrDefault(row, "date_s", null)) otherwise null,
+            ReceivedDate = try Date.From(Record.FieldOrDefault(row, "received_date", null)) otherwise null,
+            DatePeriodMismatch = DateS <> null and ReceivedDate <> null and Date.ToText(DateS, "yyyy-MM") <> Date.ToText(ReceivedDate, "yyyy-MM"),
+            DateOutsidePeriod = Period <> "All" and DateS <> null and Date.ToText(DateS, "yyyy-MM") <> Period,
+            InvalidDate = if DateS = null or ReceivedDate = null or DatePeriodMismatch or DateOutsidePeriod then {MakeCheck(row, "INVALID_DATE", "Blocking", if DateS = null then Record.FieldOrDefault(row, "date_s", null) else DateS, "Date is blank/unparseable, received-date month differs, or date is outside the selected Period.")} else {},
             Density = try Number.From(Record.FieldOrDefault(row, "den_orig", null)) otherwise null,
             PeerRows = Table.SelectRows(sourceRows, each AsText(Record.FieldOrDefault(_, "source_sheet", null)) = AsText(Record.FieldOrDefault(row, "source_sheet", null)) and Text.Upper(AsText(Record.FieldOrDefault(_, "product", null))) = Product and Record.FieldOrDefault(_, "den_orig", null) <> null),
             PeerDensities = List.RemoveNulls(List.Transform(Table.Column(PeerRows, "den_orig"), each try Number.From(_) otherwise null)),
@@ -49,7 +54,7 @@ let
             FlagText = if Value.Is(ExistingFlags, type list) then ExistingFlags else {},
             RegisteredFlags = List.Transform(FlagText, each MakeCheck(row, "REGISTER_FLAG", "Warning", _, "Register contains an existing flag."))
         in
-            List.Combine({Missing, DuplicateInvoice, DuplicateDelivery, QuantityMismatch, InvoiceLength, InvalidProduct, DensityOutlier, RegisteredFlags}),
+            List.Combine({Missing, DuplicateInvoice, DuplicateDelivery, QuantityMismatch, InvoiceLength, InvalidProduct, InvalidDate, DensityOutlier, RegisteredFlags}),
     RowsWithChecks = List.Transform(Table.ToRecords(AllRows), each RowChecks(_, if [CheckSource] = "DailyPreview" then PreviewForChecks else LedgerForChecks)),
     Flattened = List.Combine(RowsWithChecks),
     Output = if List.Count(Flattened) = 0 then #table({"CheckCode", "Severity", "Sheet", "Row", "Truck", "Invoice", "Delivery", "Value", "Message"}, {}) else Table.FromRecords(Flattened),

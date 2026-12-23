@@ -22,8 +22,12 @@ let
         (state, column) => Table.AddColumn(state, column, each null)
     ),
     Selected = Table.SelectColumns(WithAllColumns, RequiredColumns, MissingField.UseNull),
-    Typed = Table.TransformColumnTypes(
+    WithRunAt = Table.TransformColumns(
         Selected,
+        {{"run_at", each try DateTimeZone.RemoveZone(DateTimeZone.From(_)) otherwise try DateTime.From(_) otherwise null, type datetime}}
+    ),
+    Typed = Table.TransformColumnTypes(
+        WithRunAt,
         {
             {"batch_id", type text}, {"run_at", type datetime}, {"source_workbook", type text},
             {"source_sheet", type text}, {"source_row", Int64.Type}, {"source_fingerprint", type text},
@@ -39,6 +43,8 @@ let
         "en-US"
     ),
     WithPeriod = if List.Contains(Table.ColumnNames(Typed), "period") then Typed else Table.AddColumn(Typed, "period", each null, type text),
-    PeriodFiltered = if Period = "All" then WithPeriod else Table.SelectRows(WithPeriod, each Text.Trim(Text.From([period])) = Period)
+    PeriodValues = List.Transform(Table.Column(WithPeriod, "period"), each if _ = null then "" else Text.Trim(Text.From(_))),
+    PeriodIsBlank = List.Count(List.Select(PeriodValues, each _ <> "")) = 0,
+    PeriodFiltered = if Period = "All" or PeriodIsBlank then WithPeriod else Table.SelectRows(WithPeriod, each Text.Trim(Text.From([period])) = Period)
 in
     PeriodFiltered
