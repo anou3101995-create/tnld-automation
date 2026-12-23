@@ -439,93 +439,135 @@ def append_summary_rows(
         result["errors"].append("Delivery summary writer accepts .xlsx workbooks only.")
         return result
 
-    with _ExcelSession(delivery_path) as session:
-        wb = session.workbook
-        names = [str(wb.Worksheets(index).Name) for index in range(1, wb.Worksheets.Count + 1)]
-        sheet_name = find_summary_sheet(names, str(config.get("summary_sheet_prefix", "SUMMERY")))
-        ws = wb.Worksheets(sheet_name)
-        used_last = _used_last_row(ws)
-        existing_last = _last_data_row(ws, used_last)
-        first = existing_last + 1
-        last = existing_last + len(rows)
+    try:
+        from . import excel
+    except ImportError as exc:
+        raise ExcelUnavailableError("The shared worker.tnld_lib.excel helpers are required for safe workbook writes.") from exc
 
-        # Do not overwrite nonblank template or footer cells. The caller can
-        # resolve an unexpected populated block before retrying.
-        for row_num in range(first, last + 1):
-            occupied = []
-            for col in range(1, 21):
-                cell = ws.Cells(row_num, col)
-                occupied.extend((cell.Value, cell.Formula))
-            if any(value not in (None, "") for value in occupied):
-                raise WorkbookLayoutError(f"Refusing to overwrite nonblank summary template row {row_num}.")
-
-        merge_scan_last = max(used_last + len(rows) + 50, last + 50)
-        merges = _merge_addresses(ws, tuple(range(1, 21)), merge_scan_last)
-        previous = _row_snapshot(ws, existing_last) if existing_last > 5 else None
-        plan = plan_summary_layout(rows, existing_last, merges, previous)
-
-        # Find a real detail row for its formats. Prefer one with a product and
-        # avoid taking a row whose grouped cells are merged across many rows.
-        reference_row = None
-        for row_num in range(6, max(used_last, 6) + 1):
-            if ws.Cells(row_num, 7).Value not in (None, ""):
-                try:
-                    plain = not any(ws.Cells(row_num, col).MergeCells for col in _COLUMN_NUMBERS.values())
-                except Exception:
-                    plain = False
-                if plain:
-                    reference_row = row_num
-                    break
-        if reference_row is None:
-            for row_num in range(6, max(used_last, 6) + 1):
-                if ws.Cells(row_num, 7).Value not in (None, ""):
-                    reference_row = row_num
-                    result["warnings"].append("No unmerged plain detail row was available; format was copied from the first existing product row.")
-                    break
-        if reference_row is None:
-            reference_row = max(6, min(existing_last, used_last))
-        source_range = ws.Range(ws.Cells(reference_row, 1), ws.Cells(reference_row, 20))
-        target_range = ws.Range(ws.Cells(first, 1), ws.Cells(last, 20))
-        source_range.Copy()
-        target_range.PasteSpecial(Paste=_XL_PASTE_FORMATS)
-        try:
-            session.app.CutCopyMode = False
-        except Exception:
-            pass
-
-        # Remove only merges intersecting the new block. Recreate portions of
-        # those template merges below/above the appended rows after writing.
-        for address in plan["unmerge"]:
-            ws.Range(address).UnMerge()
-        serials = _next_serial(ws, existing_last, len(rows))
-        matrix = tuple(_summary_values(row, serial) for row, serial in zip(rows, serials))
-        ws.Range(ws.Cells(first, 1), ws.Cells(last, 20)).Value = matrix
-
-        for color in plan["colors"]:
-            if color["excel_color"] is not None:
-                cell = ws.Cells(color["summary_row"], 7)
-                cell.Interior.Pattern = _XL_SOLID
-                cell.Interior.Color = color["excel_color"]
-
-        for merge in plan["merges"]:
-            ws.Range(_range_address(merge["column"], merge["start_row"], merge["end_row"])).Merge()
-        for address in plan["restore_merges"]:
+    wb = None
+    opened_by_us = False
+    write_verified = False
+    try:
+        with excel.excel_app(visible=False) as app:
             try:
-                ws.Range(address).Merge()
-            except Exception as exc:
-                result["warnings"].append(f"Could not restore blank template merge {address}: {exc}")
+                wb, opened_by_us = excel.open_saved_workbook(app, delivery_path, read_only=False)
+            except excel.WorkbookLockedError as exc:
+                raise WorkbookLockedError(str(exc)) from exc
+            except excel.ExcelUnavailableError as exc:
+                raise ExcelUnavailableError(str(exc)) from exc
+            try:
+                before = excel.file_snapshot(delivery_path)
+                try:
+                    writer_app = wb.Application
+                except Exception:
+                    writer_app = app
+                excel.ensure_automatic_calculation(writer_app)
 
-        try:
-            session.app.Calculation = _XL_CALCULATION_AUTOMATIC
-        except Exception as exc:
-            raise WorkbookLayoutError(f"Could not set Excel calculation to Automatic: {exc}") from exc
-        wb.Save()
-        result.update(
-            ok=True,
-            sheet=sheet_name,
-            first_row=first,
-            last_row=last,
-            rows_added=len(rows),
-            row_map=plan["row_map"],
-        )
+                names = [str(wb.Worksheets(index).Name) for index in range(1, wb.Worksheets.Count + 1)]
+                sheet_name = find_summary_sheet(names, str(config.get("summary_sheet_prefix", "SUMMERY")))
+                ws = wb.Worksheets(sheet_name)
+                used_last = _used_last_row(ws)
+                existing_last = _last_data_row(ws, used_last)
+                first = existing_last + 1
+                last = existing_last + len(rows)
+
+                # Do not overwrite nonblank template or footer cells. The caller can
+                # resolve an unexpected populated block before retrying.
+                for row_num in range(first, last + 1):
+                    occupied = []
+                    for col in range(1, 21):
+                        cell = ws.Cells(row_num, col)
+                        occupied.extend((cell.Value, cell.Formula))
+                    if any(value not in (None, "") for value in occupied):
+                        raise WorkbookLayoutError(f"Refusing to overwrite nonblank summary template row {row_num}.")
+
+                merge_scan_last = max(used_last + len(rows) + 50, last + 50)
+                merges = _merge_addresses(ws, tuple(_COLUMN_NUMBERS.values()), merge_scan_last)
+                previous = _row_snapshot(ws, existing_last) if existing_last > 5 else None
+                plan = plan_summary_layout(rows, existing_last, merges, previous)
+
+                # Find a real detail row for its formats. Prefer one with a product and
+                # avoid taking a row whose grouped cells are merged across many rows.
+                reference_row = None
+                for row_num in range(6, max(used_last, 6) + 1):
+                    if ws.Cells(row_num, 7).Value not in (None, ""):
+                        try:
+                            plain = not any(ws.Cells(row_num, col).MergeCells for col in _COLUMN_NUMBERS.values())
+                        except Exception:
+                            plain = False
+                        if plain:
+                            reference_row = row_num
+                            break
+                if reference_row is None:
+                    for row_num in range(6, max(used_last, 6) + 1):
+                        if ws.Cells(row_num, 7).Value not in (None, ""):
+                            reference_row = row_num
+                            result["warnings"].append("No unmerged plain detail row was available; format was copied from the first existing product row.")
+                            break
+                if reference_row is None:
+                    reference_row = max(6, min(existing_last, used_last))
+                source_range = ws.Range(ws.Cells(reference_row, 1), ws.Cells(reference_row, 20))
+                target_range = ws.Range(ws.Cells(first, 1), ws.Cells(last, 20))
+                source_range.Copy()
+                target_range.PasteSpecial(Paste=_XL_PASTE_FORMATS)
+                try:
+                    writer_app.CutCopyMode = False
+                except Exception:
+                    pass
+
+                # Only the summary grouping columns D/Q/R/S are changed.
+                for address in plan["unmerge"]:
+                    ws.Range(address).UnMerge()
+                serials = _next_serial(ws, existing_last, len(rows))
+                matrix = tuple(_summary_values(row, serial) for row, serial in zip(rows, serials))
+                ws.Range(ws.Cells(first, 1), ws.Cells(last, 20)).Value = matrix
+
+                for color in plan["colors"]:
+                    if color["excel_color"] is not None:
+                        cell = ws.Cells(color["summary_row"], 7)
+                        cell.Interior.Pattern = _XL_SOLID
+                        cell.Interior.Color = color["excel_color"]
+
+                for merge in plan["merges"]:
+                    ws.Range(_range_address(merge["column"], merge["start_row"], merge["end_row"])).Merge()
+                for address in plan["restore_merges"]:
+                    try:
+                        ws.Range(address).Merge()
+                    except Exception as exc:
+                        result["warnings"].append(f"Could not restore blank template merge {address}: {exc}")
+
+                try:
+                    excel.ensure_automatic_calculation(writer_app)
+                    after = excel.save_workbook_verified(wb, delivery_path, before)
+                except excel.WorkbookLockedError as exc:
+                    raise WorkbookLockedError(str(exc)) from exc
+                except Exception as exc:
+                    raise WorkbookLayoutError(f"Workbook save or on-disk verification failed: {exc}") from exc
+                if not after or after.get("sha256") == before.get("sha256"):
+                    raise WorkbookLayoutError("Workbook save verification returned no changed on-disk sha256.")
+
+                write_verified = True
+                result.update(
+                    ok=True,
+                    sheet=sheet_name,
+                    first_row=first,
+                    last_row=last,
+                    rows_added=len(rows),
+                    row_map=plan["row_map"],
+                )
+                if opened_by_us:
+                    excel.close_workbook_if_opened(wb, opened_by_us, save=False)
+            finally:
+                if wb is not None and not write_verified:
+                    try:
+                        # Even a workbook reused from the user's Excel is closed on
+                        # failure to discard partial edits instead of leaving an
+                        # unsaved half-write for the user to save later.
+                        wb.Close(SaveChanges=False)
+                    except Exception as exc:
+                        raise WorkbookLayoutError(f"Failed to abandon partial workbook edits: {exc}") from exc
+    except excel.WorkbookLockedError as exc:
+        raise WorkbookLockedError(str(exc)) from exc
+    except excel.ExcelUnavailableError as exc:
+        raise ExcelUnavailableError(str(exc)) from exc
     return result

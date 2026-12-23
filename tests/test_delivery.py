@@ -2,7 +2,11 @@
 from __future__ import annotations
 
 import os
+import hashlib
 import sys
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -10,7 +14,9 @@ from unittest.mock import Mock, patch
 from worker.tnld_lib.delivery import (
     ExcelUnavailableError,
     WorkbookLockedError,
+    WorkbookLayoutError,
     _ExcelSession,
+    append_summary_rows,
     find_summary_sheet,
     plan_summary_layout,
 )
@@ -25,6 +31,122 @@ def row(product="REGULAR", refinery="Thailoil", po="PO-1", im4="IM4-1", date_s="
         "date_s": date_s,
         "source_fingerprint": fingerprint,
     }
+
+
+class _FakeCell:
+    def __init__(self):
+        self.Value = None
+        self.Formula = None
+        self.MergeCells = False
+        self.Interior = SimpleNamespace(Pattern=None, Color=None)
+
+
+class _FakeRange:
+    def __init__(self, sheet):
+        self.sheet = sheet
+        self._value = None
+
+    @property
+    def Value(self):
+        return self._value
+
+    @Value.setter
+    def Value(self, value):
+        if self.sheet.fail_write:
+            raise RuntimeError("synthetic mid-write failure")
+        self._value = value
+
+    def Copy(self):
+        pass
+
+    def PasteSpecial(self, Paste=None):
+        pass
+
+    def Merge(self):
+        pass
+
+    def UnMerge(self):
+        pass
+
+
+class _FakeSheet:
+    Name = "SUMMERY 01-31.12.2026"
+    UsedRange = SimpleNamespace(Row=1, Rows=SimpleNamespace(Count=5))
+
+    def __init__(self):
+        self.cells = {}
+        self.fail_write = False
+
+    def Cells(self, row_number, column_number):
+        return self.cells.setdefault((row_number, column_number), _FakeCell())
+
+    def Range(self, *_args):
+        return _FakeRange(self)
+
+
+class _FakeSheets:
+    Count = 1
+
+    def __init__(self, sheet):
+        self.sheet = sheet
+
+    def __call__(self, _key):
+        return self.sheet
+
+
+class _FakeWorkbook:
+    def __init__(self, app, sheet):
+        self.Application = app
+        self.Worksheets = _FakeSheets(sheet)
+        self.Close = Mock()
+
+
+def _invoke_append_with_fake_excel(save_behavior, fail_write=False):
+    """Run append_summary_rows against a fake COM workbook and excel helpers."""
+    import worker.tnld_lib as library
+
+    temp_dir = tempfile.TemporaryDirectory()
+    path = Path(temp_dir.name) / "synthetic.xlsx"
+    path.write_bytes(b"before")
+    app = SimpleNamespace(CutCopyMode=False)
+    sheet = _FakeSheet()
+    sheet.fail_write = fail_write
+    workbook = _FakeWorkbook(app, sheet)
+    helpers = ModuleType("worker.tnld_lib.excel")
+    helpers.ExcelUnavailableError = type("ExcelUnavailableError", (RuntimeError,), {})
+    helpers.WorkbookLockedError = type("WorkbookLockedError", (RuntimeError,), {})
+
+    @contextmanager
+    def excel_app(visible=False):
+        yield app
+
+    def file_snapshot(file_path):
+        content = Path(file_path).read_bytes()
+        return {"path": str(file_path), "sha256": hashlib.sha256(content).hexdigest()}
+
+    helpers.excel_app = excel_app
+    helpers.open_saved_workbook = Mock(return_value=(workbook, False))
+    helpers.file_snapshot = file_snapshot
+    helpers.ensure_automatic_calculation = Mock()
+    helpers.save_workbook_verified = save_behavior
+    helpers.close_workbook_if_opened = Mock()
+
+    missing = object()
+    previous_helper = getattr(library, "excel", missing)
+    library.excel = helpers
+    try:
+        with patch.dict(sys.modules, {"worker.tnld_lib.excel": helpers}):
+            outcome = append_summary_rows(
+                str(path), "2026-12", [row(product="Gasoil")], {"summary_sheet_prefix": "SUMMERY"}
+            )
+        return outcome, workbook, path, temp_dir, helpers
+    except Exception as exc:
+        return exc, workbook, path, temp_dir, helpers
+    finally:
+        if previous_helper is missing:
+            delattr(library, "excel")
+        else:
+            library.excel = previous_helper
 
 
 class SummarySheetTests(unittest.TestCase):
@@ -168,6 +290,47 @@ class LayoutPlannerTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Excel COM integration skipped on Linux/cloud; Windows Excel is required.")
     def test_windows_excel_com_integration_placeholder(self):
         self.skipTest("Requires an approved synthetic Windows Excel workbook fixture.")
+
+
+class AppendSaveSafetyTests(unittest.TestCase):
+    def test_changed_on_disk_hash_is_required_for_success(self):
+        def save_with_change(_workbook, path, _before):
+            file_path = Path(path)
+            file_path.write_bytes(file_path.read_bytes() + b"after")
+            digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
+            return {"sha256": digest}
+
+        outcome, workbook, _path, temp_dir, helpers = _invoke_append_with_fake_excel(save_with_change)
+        try:
+            self.assertIsInstance(outcome, dict)
+            self.assertTrue(outcome["ok"])
+            self.assertEqual(outcome["rows_added"], 1)
+            workbook.Close.assert_not_called()
+            helpers.close_workbook_if_opened.assert_not_called()
+        finally:
+            temp_dir.cleanup()
+
+    def test_unchanged_on_disk_hash_fails_and_abandons_reused_workbook(self):
+        outcome, workbook, _path, temp_dir, _helpers = _invoke_append_with_fake_excel(
+            lambda _workbook, _path, before: dict(before)
+        )
+        try:
+            self.assertIsInstance(outcome, WorkbookLayoutError)
+            self.assertIn("changed on-disk sha256", str(outcome))
+            workbook.Close.assert_called_once_with(SaveChanges=False)
+        finally:
+            temp_dir.cleanup()
+
+    def test_mid_write_failure_abandons_reused_workbook(self):
+        save = Mock()
+        outcome, workbook, _path, temp_dir, _helpers = _invoke_append_with_fake_excel(save, fail_write=True)
+        try:
+            self.assertIsInstance(outcome, RuntimeError)
+            self.assertIn("synthetic mid-write failure", str(outcome))
+            workbook.Close.assert_called_once_with(SaveChanges=False)
+            save.assert_not_called()
+        finally:
+            temp_dir.cleanup()
 
 
 if __name__ == "__main__":
