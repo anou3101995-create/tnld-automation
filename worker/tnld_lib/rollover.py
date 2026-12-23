@@ -330,10 +330,11 @@ def new_month(config: dict, period: str, template_path: str) -> dict:
         elif key in config:
             entry[key] = config[key]
 
-    # The supplied template determines the new delivery workbook name; other
-    # paths must have explicit period tokens rather than guessed filename edits.
+    # The supplied template IS the new delivery workbook path/name (it may be a
+    # renamed January copy with no ISO token); other paths must have explicit
+    # period tokens rather than guessed filename edits.
     try:
-        entry["delivery"] = _period_path(str(template_path), source_period, period)
+        entry["delivery"] = str(template_path)
         for key in ("transit", "sync_copies", "archive_dir"):
             if key not in source_entry:
                 return {"ok": False, "period": period, "config": deepcopy(config), "created": [], "errors": [f"Source period {source_period} is missing required config field {key!r}"]}

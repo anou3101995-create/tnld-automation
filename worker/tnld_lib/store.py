@@ -208,10 +208,10 @@ class Store:
                         flags_value = row["flags"]
                     else:
                         flags_value = "[]"
-                    if not isinstance(flags_value, str):
-                        flags_value = json.dumps(flags_value, ensure_ascii=False)
                     if flags_value is None:
                         flags_value = "[]"
+                    elif not isinstance(flags_value, str):
+                        flags_value = json.dumps(flags_value, ensure_ascii=False)
 
                     update_columns = list(columns)
                     if row_status_explicit:

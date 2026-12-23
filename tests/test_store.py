@@ -77,6 +77,13 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(inserted["truck"], "TEST-0001")
         self.assertEqual(stored["source_workbook"], "")
 
+    def test_none_flags_json_is_stored_as_empty_json_array(self) -> None:
+        row = self.sample_row()
+        row["flags_json"] = None
+        self.store.put_rows(self.batch_id, "2027-01", [row])
+        stored = self.store.get_rows(period="2027-01")[0]
+        self.assertEqual(stored["flags_json"], "[]")
+
     def test_conflict_preserves_review_state_flags_and_lineage(self) -> None:
         flags = [{"code": "SYNTHETIC_REVIEW", "field": "remark"}]
         row = self.sample_row()

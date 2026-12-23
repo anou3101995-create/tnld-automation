@@ -137,6 +137,22 @@ class RolloverTests(unittest.TestCase):
         self.assertTrue(result["ok"], result["errors"])
         self.assertEqual(result["config"]["periods"]["2027-01"]["delivery"], str(template))
 
+        # Real Owner file names carry a month name, not an ISO token. The
+        # template path supplied to new_month must be used verbatim.
+        renamed = self.temp_path / "TNLD DELIVERY NUMBER JANUARY 2027.xlsx"
+        template.replace(renamed)
+        token_config = json.loads(json.dumps(self.config))
+        token_config["periods"].pop("2027-01")
+        token_config["periods"]["2026-12"]["transit"] = str(self.temp_path / "transit-{period}.xls")
+        token_config["periods"]["2026-12"]["sync_copies"] = [str(self.temp_path / "sync-{period}.xls")]
+        token_config["periods"]["2026-12"]["archive_dir"] = str(self.temp_path / "archive-{period}")
+        realistic = new_month(token_config, "2027-01", str(renamed))
+        self.assertTrue(realistic["ok"], realistic["errors"])
+        entry = realistic["config"]["periods"]["2027-01"]
+        self.assertEqual(entry["delivery"], str(renamed))
+        self.assertEqual(entry["transit"], str(self.temp_path / "transit-2027-01.xls"))
+        self.assertEqual(entry["sync_copies"], [str(self.temp_path / "sync-2027-01.xls")])
+
         incomplete = self.write_xlsx_template("delivery-template-2027-01-incomplete.xlsx", complete=False)
         invalid_check = check_template(str(incomplete), "2027-01")
         self.assertFalse(invalid_check["ok"])
