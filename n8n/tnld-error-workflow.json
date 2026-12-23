@@ -1,0 +1,77 @@
+{
+  "name": "TNLD Error Notifications",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "error-trigger",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "command": "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"$dir=$env:TNLD_AUTO_DIR; if (-not $dir) { exit 1 }; $log=Join-Path $dir 'logs\\n8n-tnld-error.log'; New-Item -ItemType Directory -Force -Path (Split-Path $log) | Out-Null; $entry=@{at=(Get-Date).ToUniversalTime().ToString('o'); workflow='TNLD Error Notifications'; level='error'} | ConvertTo-Json -Compress; Add-Content -LiteralPath $log -Value $entry -Encoding UTF8\""
+      },
+      "id": "log-error",
+      "name": "Log Error",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        260,
+        0
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "notes": "Optional Telegram notification is intentionally disabled. Configure a Telegram node separately using TNLD_TELEGRAM_BOT_TOKEN and TNLD_TELEGRAM_CHAT_ID; never hardcode secrets."
+      },
+      "id": "notify-error-placeholder",
+      "name": "Notify Error Placeholder",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        520,
+        0
+      ]
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Log Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Error": {
+      "main": [
+        [
+          {
+            "node": "Notify Error Placeholder",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Vientiane"
+  },
+  "versionId": "tnld-error-v1",
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "tags": []
+}
