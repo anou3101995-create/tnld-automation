@@ -373,6 +373,16 @@ def _row_snapshot(ws, row_num: int) -> dict:
         date_value = date_value.date().isoformat()
     elif isinstance(date_value, date):
         date_value = date_value.isoformat()
+    elif isinstance(date_value, str):
+        text = date_value.strip()
+        day_first = re.fullmatch(r"(\d{1,2})[.](\d{1,2})[.](\d{4})", text)
+        if day_first:
+            try:
+                date_value = date(
+                    int(day_first.group(3)), int(day_first.group(2)), int(day_first.group(1))
+                ).isoformat()
+            except ValueError:
+                pass
     return {
         "refinery": _merged_value_at(ws, 4, row_num),
         "po": _merged_value_at(ws, 17, row_num),
@@ -381,11 +391,24 @@ def _row_snapshot(ws, row_num: int) -> dict:
     }
 
 
-def _as_excel_date(value: Any) -> Any:
-    if isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+def _summary_date_text(value: Any) -> Any:
+    """Keep SUMMERY dates as day-first text, matching the current detail rows.
+
+    The summary sheet stores dates like ``23.12.2026`` as text. Converting
+    them to datetime and assigning through COM lets the timezone shift the
+    serial to the previous day, and copied legacy date formats then display
+    the wrong date. Returning text keeps the exact source day visible.
+    """
+    if value is None:
+        return value
+    if isinstance(value, datetime):
+        return value.strftime("%d.%m.%Y")
+    if isinstance(value, date):
+        return value.strftime("%d.%m.%Y")
+    text = str(value).strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
         try:
-            parsed = date.fromisoformat(value)
-            return datetime(parsed.year, parsed.month, parsed.day)
+            return date.fromisoformat(text).strftime("%d.%m.%Y")
         except ValueError:
             return value
     return value
@@ -426,7 +449,7 @@ def _summary_values(row: Mapping[str, Any], serial: Any) -> tuple:
         row.get("date_s"),
         None,
     )
-    return tuple(_as_excel_date(value) for value in fields)
+    return tuple(_summary_date_text(value) for value in fields)
 
 
 def append_summary_rows(
@@ -501,23 +524,15 @@ def append_summary_rows(
                 previous = _row_snapshot(ws, existing_last) if existing_last > 5 else None
                 plan = plan_summary_layout(rows, existing_last, merges, previous)
 
-                # Find a real detail row for its formats. Prefer one with a product and
-                # avoid taking a row whose grouped cells are merged across many rows.
-                reference_row = None
-                for row_num in range(6, max(used_last, 6) + 1):
-                    if ws.Cells(row_num, 7).Value not in (None, ""):
-                        try:
-                            plain = not any(ws.Cells(row_num, col).MergeCells for col in _COLUMN_NUMBERS.values())
-                        except Exception:
-                            plain = False
-                        if plain:
-                            reference_row = row_num
-                            break
+                # Copy formats from the last existing data row, which is the
+                # current Owner layout. Older template rows may carry legacy
+                # date/text formats that display newly appended dates wrong
+                # (m/d/yyyy plus timezone shift on real datetime values).
+                reference_row = existing_last if existing_last >= 5 else None
                 if reference_row is None:
                     for row_num in range(6, max(used_last, 6) + 1):
                         if ws.Cells(row_num, 7).Value not in (None, ""):
                             reference_row = row_num
-                            result["warnings"].append("No unmerged plain detail row was available; format was copied from the first existing product row.")
                             break
                 if reference_row is None:
                     reference_row = max(6, min(existing_last, used_last))

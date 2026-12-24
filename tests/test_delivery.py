@@ -6,6 +6,7 @@ import hashlib
 import sys
 import tempfile
 from contextlib import contextmanager
+from datetime import date, datetime
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 import unittest
@@ -16,6 +17,9 @@ from worker.tnld_lib.delivery import (
     WorkbookLockedError,
     WorkbookLayoutError,
     _ExcelSession,
+    _row_snapshot,
+    _summary_date_text,
+    _summary_values,
     append_summary_rows,
     find_summary_sheet,
     plan_summary_layout,
@@ -161,6 +165,60 @@ class SummarySheetTests(unittest.TestCase):
             find_summary_sheet(["SUMMERY PTTLAO"])
         with self.assertRaises(ValueError):
             find_summary_sheet(["SUMMERY A", "SUMMERY B"])
+
+
+class SummaryDateFormattingTests(unittest.TestCase):
+    def test_day_first_text_is_stable_for_iso_and_date_objects(self):
+        self.assertEqual(_summary_date_text("2026-12-24"), "24.12.2026")
+        self.assertEqual(_summary_date_text(datetime(2026, 12, 24)), "24.12.2026")
+        self.assertEqual(_summary_date_text(date(2026, 12, 24)), "24.12.2026")
+        self.assertEqual(_summary_date_text("24.12.2026"), "24.12.2026")
+
+    def test_summary_values_write_visible_dates_as_text_not_datetime(self):
+        sample = {
+            "loss_gain": -220,
+            "truck": "DEMO-01",
+            "refinery": "IRPC",
+            "delivery_no": "7999000001",
+            "invoice_no": "9999000001",
+            "product": "Gasoil",
+            "quantity_l": 42000,
+            "lrt30_l": 41780,
+            "temp_orig": 36.5,
+            "den_orig": 0.8231,
+            "loaded_date": "2026-12-23",
+            "received_date": "2026-12-24",
+            "temp_recv": 28,
+            "den_recv": 818,
+            "remark": "THANALENG",
+            "po": "9999",
+            "im4": "DEMO-IM4",
+            "date_s": "2026-12-24",
+        }
+        values = _summary_values(sample, 164)
+        self.assertEqual(values[0], 164)
+        self.assertEqual(values[11], "23.12.2026")
+        self.assertEqual(values[12], "24.12.2026")
+        self.assertEqual(values[18], "24.12.2026")
+        for index in (11, 12, 18):
+            self.assertIsInstance(values[index], str)
+
+    def test_row_snapshot_normalizes_day_first_text_date_for_grouping(self):
+        cells = {
+            4: "IRPC",
+            17: "9999",
+            18: "DEMO-IM4",
+            19: "24.12.2026",
+        }
+
+        class _SnapshotSheet:
+            def Cells(self, _row, col):
+                return SimpleNamespace(MergeCells=False, Value=cells.get(col))
+
+        snapshot = _row_snapshot(_SnapshotSheet(), 165)
+        self.assertEqual(snapshot["date_s"], "2026-12-24")
+        self.assertEqual(snapshot["refinery"], "IRPC")
+        self.assertEqual(snapshot["po"], "9999")
 
 
 class LayoutPlannerTests(unittest.TestCase):

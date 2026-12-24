@@ -758,6 +758,18 @@ def append_operation_and_transit(transit_path: str, period: str, rows: list[dict
                     ws_tr.Cells(r, col).Value2 = entry["values_b_y"][col - 2]
                 ws_tr.Cells(r, 26).Value2 = entry["cells"]["Z"]
                 ws_tr.Rows(r).RowHeight = ROW_HEIGHT_PT
+                # Column A and Z are merged in the template rows, so copying
+                # a single template row can lose their 12pt bold style. Set
+                # the Owner-approved date/supply style explicitly on new rows.
+                for col in (1, 26):
+                    cell = ws_tr.Cells(r, col)
+                    cell.Font.Name = "Saysettha OT"
+                    cell.Font.Size = 12
+                    cell.Font.Bold = True
+                    cell.Font.Color = 0
+                    cell.HorizontalAlignment = -4108
+                    cell.VerticalAlignment = -4108
+                    cell.WrapText = False
             _apply_merges(ws_tr, plan)
             _apply_borders(ws_tr, plan)
 
